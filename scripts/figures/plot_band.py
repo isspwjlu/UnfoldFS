@@ -53,34 +53,117 @@ def read_dat(path):
     return np.array(dists), en, w
 
 
+def _match_traj(en, w):
+    """逐区间把左端行与右端行按 |ΔE| + 0.25|Δw| 最小配对(匈牙利算法)。
+
+    返回 perm (n_k-1, n_band): ``perm[i][j]`` = 左端第 j 行在右端的行号。
+    只在相邻两点间局部配对, 不做跨路径的全局链式追踪。
+
+    ⚠ 权重差项: 真实带的谱权重沿 k 光滑变化, 交叉两侧的两条带权重
+      截然不同(主带 w≈1, 副本 w≈0)。只用 |ΔE| 时, 近简并交叉处
+      "弹跳"配对(能量更连续)会赢, 主带被画成 V 形拐点(实测
+      dist≈0.23/0.35/2.53 处的残留刻痕即此); 加权重差项后配对沿
+      权重光滑的物理带延续, 拐点消失。
+    """
+    from scipy.optimize import linear_sum_assignment
+    n_band, n_k = en.shape
+    perm = np.empty((max(n_k - 1, 0), n_band), dtype=int)
+    for i in range(n_k - 1):
+        cost = (np.abs(en[:, i][:, None] - en[:, i + 1][None, :])
+                + 0.25 * np.abs(w[:, i][:, None] - w[:, i + 1][None, :]))
+        perm[i] = linear_sum_assignment(cost)[1]
+    return perm
+
+
+def _traj_dens(en, perm, sig_min, refine):
+    """自适应加密倍数: 判据 = **匹配后轨迹**的区间能量变化。
+
+    原始行差在交叉处被换手夸大, 会把平缓区间误判成陡带。判据:
+    每区间取各轨迹 |ΔE| 的最大值, 加密到 ΔE_step ≤ 0.25·sig_min;
+    下限 = refine(平缓区间维持原倍数即可), 上限 600 防内存失控。
+    """
+    n_band, n_k = en.shape
+    if refine and refine > 1 and n_k > 1:
+        seg = np.abs(en[perm, np.arange(1, n_k)[:, None]]
+                     - en[:, :-1].T).max(axis=1)
+        dens = np.clip(np.ceil(seg / (0.25 * sig_min)).astype(int),
+                       int(refine), 600)
+        return np.where(np.isfinite(seg), dens, int(refine))
+    return np.ones(max(n_k - 1, 0), dtype=int)
+
+
 def heatmap_panel(ax, dist, en, w, e_f, lo, hi, sigma, cmap="jet",
-                  rasterized=False, norm=None, wcol=None):
+                  rasterized=False, norm=None, wcol=None, refine=24,
+                  n_plot=None):
     """A(k,E) 热图: 颜色 = 按画窗归一化的权重, y 轴 = E - E_F。
 
     ``norm`` 可传 matplotlib 的 Normalize/LogNorm; 缺省是线性 0..1。
     ``wcol``: 直接给定**颜色值**(与 w 同形)⇒ 绕开"按画窗归一化的权重"这一步,
     用来画别的编码(例如"到原胞带的能量偏差")。给定它时 norm/vmin/vmax 直接
     作用在 wcol 上。
+
+    ⚠ 2026-11-29 起与 ``folded_panel`` 同一套**轨迹**口径(匹配/加密/渲染的
+      理由见其 docstring): 逐区间匈牙利配对(代价含权重差项)→ 能量与颜色都
+      **沿匹配轨迹**线性插值(单层沉积: 颜色就是权重, 不分主带/副本)→
+      重采样到均匀 k 网格后 imshow。旧实现(逐行沉积 + pcolormesh)在能级
+      交叉处把行画成 X 交叉、颜色在中点垂直切断, 非均匀列还与像素网格
+      拍频出竖缝 —— CDW 图(fig7)实测有点状竖纹与块状像素。
     """
-    step = max((hi - lo) / 1400.0, 1e-3)
-    e_grid = np.arange(lo, hi + 0.5 * step, step)
-    bl = np.nanmin(en, axis=1)[:, None]
-    bh = np.nanmax(en, axis=1)[:, None]
-    mask = np.broadcast_to((bh >= lo) & (bl <= hi), w.shape)
+    en = np.asarray(en, dtype=float)
+    dist = np.asarray(dist, dtype=float)
+    w = np.asarray(w, dtype=float)
+    # 路径端点被算两次 => 去重(否则配对/沉积画退化区间)
+    keep = np.concatenate([[True], np.diff(dist) > 0])
+    dist = dist[keep]
+    en = en[:, keep]
+    w = w[:, keep]
     if wcol is None:
+        bl = np.nanmin(en, axis=1)[:, None]
+        bh = np.nanmax(en, axis=1)[:, None]
+        mask = np.broadcast_to((bh >= lo) & (bl <= hi), w.shape)
         wcol = band._band_figure_colors(w, "linear", mask=mask).reshape(w.shape)
     else:
-        wcol = np.asarray(wcol, dtype=float).reshape(w.shape)
-    # 路径端点被算两次 => 去重(否则 pcolormesh 画退化格)
-    keep = np.concatenate([[True], np.diff(dist) > 0])
-    A = band.band_spectral_function(dist[keep], en[:, keep], wcol[:, keep],
-                                    e_grid, sigma)
-    if norm is None:
-        im = ax.pcolormesh(dist[keep], e_grid - e_f, A, cmap=cmap, vmin=0.0,
-                           vmax=1.0, shading="auto", rasterized=rasterized)
-    else:
-        im = ax.pcolormesh(dist[keep], e_grid - e_f, A, cmap=cmap, norm=norm,
-                           shading="auto", rasterized=rasterized)
+        wcol = np.asarray(wcol, dtype=float).reshape(w.shape)[:, keep]
+    step = max((hi - lo) / 1400.0, 1e-3)
+    e_grid = np.arange(lo, hi + 0.5 * step, step)
+
+    perm = _match_traj(en, w)
+    dens = _traj_dens(en, perm, sigma, refine)
+    n_band, n_k = en.shape
+    A = np.zeros((int(dens.sum()), e_grid.size))
+    d_cols = np.empty(int(dens.sum()))
+    tc = max(1, int(2.0e6 // max(n_band * e_grid.size, 1)))
+    c0 = 0
+    for i in range(n_k - 1):
+        n = int(dens[i])
+        t = np.arange(n) / n
+        e_l, e_r = en[:, i], en[perm[i], i + 1]
+        c_l, c_r = wcol[:, i], wcol[perm[i], i + 1]
+        good = (np.isfinite(e_l) & np.isfinite(e_r)
+                & np.isfinite(c_l) & np.isfinite(c_r))
+        d_cols[c0:c0 + n] = dist[i] + (dist[i + 1] - dist[i]) * t
+        if good.any():
+            E_tr = e_l[good][:, None] + (e_r[good] - e_l[good])[:, None] * t
+            C_tr = c_l[good][:, None] + (c_r[good] - c_l[good])[:, None] * t
+            for t0 in range(0, n, tc):
+                t1 = min(n, t0 + tc)
+                diff = e_grid[None, None, :] - E_tr[:, t0:t1, None]
+                g = C_tr[:, t0:t1, None] * np.exp(-0.5 * (diff / sigma) ** 2)
+                A[c0 + t0:c0 + t1] += g.sum(axis=0)
+        c0 += n
+    # 渲染用**均匀 k 网格 + imshow**(理由见 folded_panel 的渲染管线注释:
+    # 面积平均重采样 + imshow; pcolormesh 的亚像素四边形在低 dpi 下摩尔纹
+    # 点串)。列数由 _display_cols 按栅格宽度自适应。
+    if n_plot is None:
+        n_plot = _display_cols(ax, d_cols.size)
+    d_plot = np.linspace(dist[0], dist[-1], int(n_plot))
+    A_plot = _resample_avg(A, d_cols, d_plot)
+    kw = {} if norm is not None else dict(vmin=0.0, vmax=1.0)
+    im = ax.imshow(A_plot.T, origin="lower", aspect="auto",
+                   extent=(d_plot[0], d_plot[-1],
+                           e_grid[0] - e_f, e_grid[-1] - e_f),
+                   cmap=cmap, norm=norm, interpolation="bilinear",
+                   rasterized=rasterized, zorder=1, **kw)
     ax.axhline(0.0, color="w", linestyle="--", linewidth=0.9, zorder=3)
     ax.set_ylim(lo - e_f, hi - e_f)
     ax.set_xlim(dist[0], dist[-1])
@@ -115,10 +198,41 @@ def track_bands(en):
     return phys
 
 
+def _display_cols(ax, d_cols_size, floor=384, cap=2400):
+    """显示网格的列数: 与**栅格宽度**匹配。
+
+    pcolormesh 的四边形比显示像素窄得多时(固定 2400 列 ≫ 窄面板的
+    ~340 个栅格像素), Agg 栅格化的亚像素四边形与像素网格拍频 —— 陡带
+    呈点状虚线(实测 fig1 的 (b)(c) 面板, PDF 按 300 dpi 栅格化, 与
+    ``prb_style.save`` 一致)。目标: 四边形宽 ≥ ~1 像素 ⇒ 列数 ≈
+    1.2 × 面板栅格宽。同时**下采样不能超过 ~8 倍**: ``np.interp`` 跳列
+    取样会把陡带高斯斑的间距拉开 d_cols/8 倍(d_cols 很大时按它放宽下限)。
+    """
+    w_px = ax.get_position().width * ax.figure.get_size_inches()[0] * 300
+    return int(np.clip(max(1.2 * w_px, d_cols_size / 8.0), floor, cap))
+
+
+def _resample_avg(A, d_cols, d_plot):
+    """把非均匀列的沉积数组**面积平均**重采样到均匀显示网格。
+
+    ⚠ 不能用 ``np.interp``(跳列点采样): 陡脊在固定 E 行上的 k 向宽度只有
+      ~十几个沉积子列(σ/ΔE_step), 点采样会隔列跳过 bump ⇒ 渲染成**点串**
+      (实测 fig1 (b)(c) 面板的陡带橙蓝交替点链 —— 沉积数组本身逐位验证是
+      连续的, 峰值 0.999)。面积平均对每个显示列取其 k 跨度内所有子列的
+      均值, 给出连续的脊; 这也正是有限 k 分辨率下像素积分的物理口径。
+    """
+    half = 0.5 * (d_plot[1] - d_plot[0])
+    lo_i = np.searchsorted(d_cols, d_plot - half, side="left")
+    hi_i = np.searchsorted(d_cols, d_plot + half, side="right")
+    cs = np.vstack([np.zeros((1, A.shape[1])), np.cumsum(A, axis=0)])
+    n = (hi_i - lo_i)[:, None]
+    return (cs[hi_i] - cs[lo_i]) / np.maximum(n, 1)
+
+
 def folded_panel(ax, dist, en, w, e_f, lo, hi, sigma,
                  cmap="turbo", rasterized=False, main_thresh=0.5,
                  replica_value=0.12, bg=None, n_energy=1400, vmax=1.0,
-                 replica_sigma=None, refine=12):
+                 replica_sigma=None, refine=12, n_plot=None):
     """**折叠图像**面板: 按 vaspkit/MATLAB 的方式铺 (k, E) 谱函数。
 
     物理: 折叠关系是 **超胞在 K 点的 N 条带 = 各候选原胞动量上各自的原胞带**,
@@ -138,14 +252,28 @@ def folded_panel(ax, dist, en, w, e_f, lo, hi, sigma,
     ``unfold_band_plot_mirror.m`` 也不按带号画, 而是直接
     ``pcolor(momentum, energy, weight)`` 把 (k, E) 网格铺开。本函数照此办理。
 
+    ⚠ **为什么按"轨迹"而不是按"行"插值** (2026-11-29 画法修订): 展开结果的
+      行是**每点按能量重排的名次**, 能级交叉处同一条物理带会换手 ⇒ 对行插值
+      (无论能量 PCHIP 还是权重线性)都会在换手区间把两条真实轨迹画成 X 交叉,
+      并把亮脊的权重在中点垂直切断 —— 陡带的"串珠/竖线劈裂"都源于此
+      (实测换手处行间能量跳变 max 15.8 eV)。本函数先**逐区间做匈牙利匹配**
+      (最小化 |ΔE|, 只在相邻两点间局部配对, 不做跨路径的全局链式追踪), 把行
+      重连成物理轨迹; 能量与权重都**沿轨迹**线性插值 —— 主带轨迹的显示值
+      恒 ≥ ``replica_value``, 不再中途归零。加密 ≥24 倍时区间内线性插值与
+      光滑插值逐像素不可分, 不必再上三次插值。
+
+    ⚠ **两层语义**(底层副本 / 顶层主带; 用户 2026-11-29 指定): 主带轨迹
+      (区间两端权重任一 > ``main_thresh``)沉积进 A_main, 其余沉积进 A_rep,
+      显示时用**单数组** ``where(A_main ≥ replica_value, A_main, A_rep)``
+      合成 —— 副本(蓝)永远画在主带(红)之下, 主脊在任何副本交叠处都保持
+      全亮度, 不会被低权重层的裙边压暗。(合成单数组后一次 imshow 渲染;
+      叠两个渲染层在亚像素四边形下会层间透色。)
+
     ⚠ **为什么要在 k 方向加密** (``refine``): 路径上相邻 k 点的能量间隔最大
-    0.48 eV, 远大于高斯宽度 ⇒ 相邻点的高斯不重叠 ⇒ 图上出现点状虚线
-    (实测 30.5% 的相邻点间隔超过 σ)。⇒ 在 k 方向加密:
-    能量用 **PCHIP 插值**(单调保形, 比线性光滑、不象样条那样过冲),
-    权重取**最近邻**(主带/副本的身份是离散的; 若插值会在两者之间造出
-    假的中间权重, 主带会出现红白条纹)。加密倍数按**区间最大能量变化**
-    自适应(ΔE_step ≤ 0.25σ_min), ``refine`` 只是下限 —— 固定倍数在
-    最陡的带处会串珠(实测 24 倍不够)。
+    ~0.17 eV, 远大于高斯宽度 ⇒ 相邻点的高斯不重叠 ⇒ 图上出现点状虚线。
+    加密倍数按**匹配后轨迹**的区间能量变化自适应(ΔE_step ≤ 0.25σ_min;
+    原始行差在交叉处被换手夸大, 不能用作判据), ``refine`` 只是下限,
+    上限 600 防内存失控。
 
     ``replica_value``: 副本(权重≈0)的带用这个固定值画出来。它们的真实权重
     就是 0, 用权重着色必然不可见 ⇒ 只能给一个约定的显示值。设 0 则不画副本。
@@ -155,76 +283,77 @@ def folded_panel(ax, dist, en, w, e_f, lo, hi, sigma,
     w = np.asarray(w, dtype=float)
     dist = np.asarray(dist, dtype=float)
     e_grid = np.linspace(lo, hi, n_energy)
+    n_band, n_k = en.shape
 
-    # --- k 方向加密: 能量 PCHIP 插值, 权重最近邻 ---
-    #
-    # ⚠ 加密倍数**按局部色散斜率自适应**, 不再用固定倍数: 每列沉积的是一条
-    #   竖直高斯, 相邻列的能量差一旦超过高斯宽度, 陡带上的沉积彼此脱开,
-    #   图上出现**串珠状虚线**(实测固定 24 倍在最陡的带处仍会脱开)。
-    #   判据: 每个路径区间取各带最大能量变化 ΔE, 加密到 ΔE_step ≤ 0.25σ_min
-    #   (副本的高斯更窄, σ_min = min(sigma, replica_sigma)); 下限 = refine
-    #   (平缓区间维持原倍数即可), 上限 600 防内存失控。
     sig_r = sigma if replica_sigma is None else replica_sigma
     sig_min = min(sigma, sig_r)
-    if refine and refine > 1:
-        seg = np.nanmax(np.abs(np.diff(en, axis=1)), axis=0)
-        dens = np.clip(np.ceil(seg / (0.25 * sig_min)).astype(int),
-                       int(refine), 600)
-        dens = np.where(np.isfinite(seg), dens, int(refine))
-        cols = [dist[i] + np.diff(dist)[i] * np.arange(1, int(n)) / int(n)
-                for i, n in enumerate(dens)]
-        d_new = np.unique(np.concatenate([dist] + cols))
-    else:
-        d_new = dist
-    A = np.zeros((d_new.size, n_energy), dtype=float)
-    for b in range(en.shape[0]):
-        # 能量插值: PCHIP(单调保形三次插值, 不过冲)优先 —— 比线性光滑,
-        # 不会像三次样条那样在交叉处甩出过冲; k 点有重复/不足两个时退回线性。
-        eb = en[b]
-        m = np.isfinite(eb)
-        e_new = None
-        if m.sum() >= 2 and np.all(np.diff(dist[m]) > 0):
-            try:
-                from scipy.interpolate import PchipInterpolator
-                e_new = PchipInterpolator(dist[m], eb[m],
-                                          extrapolate=False)(d_new)
-            except Exception:
-                e_new = None
-        if e_new is None:
-            e_new = np.interp(d_new, dist, eb)
-        # ⚠ 沉积振幅用**权重的线性插值**, 不用最近邻: 主带与折叠副本在能级
-        #   交叉处交换身份, 真实权重沿 k 是光滑函数(超胞本征态在避免交叉处
-        #   连续混合); 最近邻把这次交换画成区间中点处的一刀**竖直切断**
-        #   (亮脊在翻转列戛然而止 —— "竖线劈裂"假象)。线性插值给出光滑交接;
-        #   与 replica_value 取 max 保证副本行(w≈0)仍是约定的显示值 0.11,
-        #   纯主带行(w≡1)插值后仍是 1, 不会出现假条纹。
-        w_new = np.interp(d_new, dist, w[b])
-        is_main = w_new > main_thresh
-        val = np.maximum(w_new, replica_value)
-        sg = np.where(is_main, sigma, sig_r)
-        ok = np.isfinite(e_new) & (val > 0.0)
-        if not ok.any():
-            continue
-        diff = e_grid[None, :] - e_new[ok][:, None]
-        A[ok] += val[ok][:, None] * np.exp(-0.5 * (diff / sg[ok][:, None]) ** 2)
+
+    # --- 1) 轨迹匹配 + 2) 自适应加密: 共享 helper(理由见 _match_traj /
+    #       _traj_dens 的 docstring) ---
+    perm = _match_traj(en, w)
+    dens = _traj_dens(en, perm, sig_min, refine)
+
+    # --- 3) 轨迹段沉积: 每区间把 [dist[i], dist[i+1]) 分成 n 个子列, 能量与
+    #       权重都沿匹配轨迹线性插值; 主带轨迹沉积进 A_main, 副本轨迹沉积进
+    #       A_rep。两层分开铺, 分层渲染才有"副本压不暗主脊"的保证。 ---
+    A_main = np.zeros((int(dens.sum()), n_energy))
+    A_rep = np.zeros_like(A_main)
+    d_cols = np.empty(int(dens.sum()))
+    tc = max(1, int(2.0e6 // max(n_band * n_energy, 1)))
+    c0 = 0
+    for i in range(n_k - 1):
+        n = int(dens[i])
+        t = np.arange(n) / n
+        e_l, e_r = en[:, i], en[perm[i], i + 1]
+        w_l, w_r = w[:, i], w[perm[i], i + 1]
+        good = (np.isfinite(e_l) & np.isfinite(e_r)
+                & np.isfinite(w_l) & np.isfinite(w_r))
+        d_cols[c0:c0 + n] = dist[i] + (dist[i + 1] - dist[i]) * t
+        if good.any():
+            e_l, e_r = e_l[good], e_r[good]
+            w_l, w_r = w_l[good], w_r[good]
+            E_tr = e_l[:, None] + (e_r - e_l)[:, None] * t
+            W_tr = w_l[:, None] + (w_r - w_l)[:, None] * t
+            is_main = np.maximum(w_l, w_r) > main_thresh
+            val = np.maximum(W_tr, replica_value)
+            sg = np.where(is_main, sigma, sig_r)[:, None, None]
+            msk = is_main[:, None, None]
+            for t0 in range(0, n, tc):
+                t1 = min(n, t0 + tc)
+                diff = e_grid[None, None, :] - E_tr[:, t0:t1, None]
+                g = val[:, t0:t1, None] * np.exp(-0.5 * (diff / sg) ** 2)
+                A_main[c0 + t0:c0 + t1] += np.where(msk, g, 0.0).sum(axis=0)
+                A_rep[c0 + t0:c0 + t1] += np.where(~msk, g, 0.0).sum(axis=0)
+        c0 += n
     if bg:
         ax.set_facecolor(bg)
-    # ⚠ 渲染用**均匀 k 网格 + imshow**, 不直接 pcolormesh 非均匀列: 自适应加密
-    #   的列宽差异极大(陡带区间比平缓区密 20 倍), Agg 栅格化时亚像素宽的四边形
-    #   与像素网格拍频, 会在图上留下周期性的**竖直细缝**(劈裂假象; A 数组本身
-    #   已验证无缺陷)。重采样到均匀网格后 imshow 渲染, 无拍频; 显示级双线性
-    #   插值让脊更细。显示插值不改数据: 带位置由 PCHIP 决定, 权重身份仍是
-    #   最近邻。
-    n_plot = min(4 * d_new.size, 2400)
-    d_plot = np.linspace(d_new[0], d_new[-1], n_plot)
-    A_plot = np.empty((n_plot, A.shape[1]))
-    for i in range(A.shape[1]):
-        A_plot[:, i] = np.interp(d_plot, d_new, A[:, i])
-    im = ax.imshow(A_plot.T, origin="lower", aspect="auto",
+    # ⚠ 渲染管线(2026-11-29 定稿):
+    #   ① 沉积在自适应加密的非均匀列上 → **面积平均**重采样到均匀显示网格
+    #     (_resample_avg; np.interp 的跳列点采样会隔列跳过陡脊的窄 bump,
+    #     把它打成点串);
+    #   ② 主带/副本用**单数组**合成(分层语义, 见下);
+    #   ③ **imshow** 渲染 —— 不能用 pcolormesh: 显示列数多于显示像素时
+    #     (低 dpi 预览 160 dpi 下窄面板只有 ~180 px), QuadMesh 对每个亚像素
+    #     四边形各自反走样, 陡带阶梯上出现**橙蓝交替的摩尔纹点串**(实测:
+    #     同一数组 160 dpi pcolormesh 点串、300 dpi 消失、imshow 两种 dpi
+    #     都干净; ①的 np.interp 点采样是另一个独立的点串来源)。
+    if n_plot is None:
+        n_plot = _display_cols(ax, d_cols.size)
+    d_plot = np.linspace(dist[0], dist[-1], int(n_plot))
+    A_rep_p = _resample_avg(A_rep, d_cols, d_plot)
+    A_main_p = _resample_avg(A_main, d_cols, d_plot)
+    # 分层语义(用户 2026-11-29 指定: 副本在下、主带在上)用**单数组合成**实现:
+    #   A_disp = where(A_main ≥ replica_value, A_main, A_rep)
+    # 主脊在任何副本交叠处保持全亮度, 主带的暗裙不盖副本的亮芯 —— 与
+    # "副本层铺底 + 主带层掩裙叠顶"逐像素等价; 且单层渲染不存在层间 alpha
+    # 透色。
+    tiny = replica_value if replica_value > 0 else 0.0
+    A_disp = np.where(A_main_p >= tiny, A_main_p, A_rep_p)
+    im = ax.imshow(A_disp.T, origin="lower", aspect="auto",
                    extent=(d_plot[0], d_plot[-1],
                            e_grid[0] - e_f, e_grid[-1] - e_f),
                    cmap=cmap, vmin=0.0, vmax=vmax,
-                   interpolation="bilinear", rasterized=rasterized)
+                   interpolation="bilinear", rasterized=rasterized, zorder=1)
     return im
 
 

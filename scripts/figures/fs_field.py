@@ -91,6 +91,31 @@ def cart_grid(fx, fy, b2d):
     return X, Y
 
 
+def sample_field_cart(field, b2d, lims, n_pix=700):
+    """把周期场 A(k,E_F) 用**分数坐标上的周期三次样条**重采样到笛卡尔
+    规则网格, 供 ``imshow`` 渲染。
+
+    背景场是网格采样的 (n1×n2), ``pcolormesh`` 直接画会出现**像素化**的
+    块状结构(实测 96×96 的 npz 在栏宽 ~2 in 下每格 ~6 px)。插值在
+    **分数坐标**上做(order=3, ``mode="grid-wrap"`` —— 场在倒格胞上周期,
+    窗口超出 [0,1)² 的部分自动取周期像), 三次样条过点 ⇒ 只让格点之间
+    更细腻, 脊的位置不动。
+
+    返回 (A, extent): A 形状 (ny, nx)(行 = y), extent = (x0, x1, y0, y1)。
+    """
+    from scipy.ndimage import map_coordinates
+    field = np.asarray(field, dtype=float)
+    n1, n2 = field.shape
+    xs = np.linspace(lims[0][0], lims[0][1], n_pix)
+    ys = np.linspace(lims[1][0], lims[1][1], n_pix)
+    X, Y = np.meshgrid(xs, ys)                      # (ny, nx)
+    B = np.asarray(b2d, dtype=float).T              # 列 = b1, b2
+    f1f2 = np.linalg.solve(B, np.stack([X.ravel(), Y.ravel()]))
+    coords = np.stack([f1f2[0] * n1, f1f2[1] * n2])
+    A = map_coordinates(field, coords, order=3, mode="grid-wrap")
+    return A.reshape(X.shape), (xs[0], xs[-1], ys[0], ys[-1])
+
+
 def clip_to_bz(field, X, Y, hexv):
     """把第一布里渊区**之外**的场置 NaN。
 
@@ -176,23 +201,33 @@ def draw_field_panel(ax, field, fx, fy, b2d, segs, hexv, lims, norm,
                      cmap="turbo", lw=1.5, fs_color=COLOR_FS,
                      ref_segs=None, ref_color=COLOR_REF, ref_lw=3.0,
                      rasterized=True, clip_bz=True, seg_vals=None,
-                     line_norm=None, line_cmap=None, fs_dashed=False):
+                     line_norm=None, line_cmap=None, fs_dashed=False,
+                     cart=None):
     """画一个"背景场 + 费米面"的面板。
 
     ``seg_vals``: 每段费米面中点处的 A(k,E_F) —— 给定则**按它给线着色**。
     ``line_norm``: 线专用的色标(缺省与背景共用)。费米面上 A 的取值集中在
     0.5~1 ⇒ 线若用完整色标, 有一半是深蓝(与底色混在一起, 看不见);
     给线单独一个只覆盖亮端的区间, 线就既清楚又有层次。
+    ``cart``: (A, extent) —— ``sample_field_cart`` 的输出(笛卡尔规则网格
+    + 周期三次插值的细化场)。给定则用 ``imshow`` 渲染背景(细腻, 无
+    pcolormesh 在粗网格上的块状像素化), ``field/fx/fy`` 不再使用。
     """
-    X, Y = cart_grid(fx, fy, b2d)
     # BZ 边界先建好, 后面用它做**精确裁剪**(set_clip_path)。若改成在数据
     # 层把 BZ 外的点置 NaN, gouraud 着色会在 NaN 边界上插值出锯齿毛边。
     bz_patch = Polygon(hexv, closed=True, fill=False,
                        edgecolor="#55659f", lw=0.8, ls="--", alpha=0.6,
                        zorder=1)
     ax.add_patch(bz_patch)
-    im = ax.pcolormesh(X, Y, field, cmap=cmap, norm=norm, shading="gouraud",
-                        rasterized=rasterized, zorder=0)
+    if cart is not None:
+        A, extent = cart
+        im = ax.imshow(A, origin="lower", extent=extent, cmap=cmap,
+                       norm=norm, interpolation="bilinear",
+                       rasterized=rasterized, zorder=0)
+    else:
+        X, Y = cart_grid(fx, fy, b2d)
+        im = ax.pcolormesh(X, Y, field, cmap=cmap, norm=norm,
+                           shading="gouraud", rasterized=rasterized, zorder=0)
     if clip_bz:
         im.set_clip_path(bz_patch)
     if ref_segs is not None and len(ref_segs):
