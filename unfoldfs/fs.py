@@ -25,7 +25,7 @@ from typing import List, Optional, Sequence, Tuple
 
 import numpy as np
 
-from .geometry import SymmetryOps, rotation_inverse
+from .geometry import SymmetryOps
 
 __all__ = [
     "SpectralSlice",
@@ -79,9 +79,6 @@ class SpectralSlice:
     sigma: float
     k_frac: np.ndarray
     k_cart: np.ndarray
-    orbital_weights: Optional[np.ndarray] = None
-    """(n_band, n1, n2, norb) 逐轨道谱权重; npz 里没有则为 None。"""
-    orbital_labels: tuple = ()
 
     @property
     def a_ef(self) -> np.ndarray:
@@ -100,10 +97,12 @@ def load_spectral_npz(path: str, kz: Optional[float] = None) -> SpectralSlice:
     """
     d = np.load(path)
     kf = np.asarray(d["k_frac"])
-    n_orb = int(np.asarray(d["band_orb"]).shape[2]) if "band_orb" in d.files else 0
-    fx = np.unique(np.round(kf[:, 0], 6))
-    fy = np.unique(np.round(kf[:, 1], 6))
-    fz = np.unique(np.round(kf[:, 2], 6))
+    # 12 位小数: 网格坐标本身精确到 ~1e-15, 但零点附近有 ±1e-16 的浮点噪声;
+    # 舍到 6 位会引入 ~3e-7 的**非均匀性**, 双线性/梯度都会在尖锐的谱脊上
+    # 放大它(实测把直算的 δ(R) 地板从 1e-5 抬到 2.6e-3)。
+    fx = np.unique(np.round(kf[:, 0], 12))
+    fy = np.unique(np.round(kf[:, 1], 12))
+    fz = np.unique(np.round(kf[:, 2], 12))
     n1, n2, n3 = len(fx), len(fy), len(fz)
     k3 = n3 // 2 if kz is None else int(np.argmin(np.abs(fz - float(kz))))
     sel = np.arange(n1 * n2) * n3 + k3
@@ -121,12 +120,6 @@ def load_spectral_npz(path: str, kz: Optional[float] = None) -> SpectralSlice:
         sigma=float(d["sigma"]),
         k_frac=kf[sel],
         k_cart=np.asarray(d["k_cart"])[sel],
-        # npz 里 band_orb 的约定: (n_points, n_band, norb)(与 band_e 同布局)
-        orbital_weights=(np.asarray(d["band_orb"])[sel]
-                         .reshape(n1, n2, -1, n_orb).transpose(2, 0, 1, 3)
-                         if "band_orb" in d.files else None),
-        orbital_labels=(tuple(str(x) for x in d["orb_labels"])
-                        if "orb_labels" in d.files else ()),
     )
 
 
@@ -176,8 +169,11 @@ def crest_field(a: np.ndarray, e_grid: np.ndarray, e_f: float, sigma: float,
     # 闸门①: 在**全能量网格**上检验是不是真局域极大
     sel_idx = np.nonzero(sel)[0]
     jfull = sel_idx[j][..., None]
+    # 两侧都要夹住: 峰落在能量网格的端点时, "右邻"就是自己 ⇒ 不算局域极大;
+    # 不夹上界会直接越界(IndexError)。
+    last = a.shape[-1] - 1
     left = np.take_along_axis(a, np.clip(jfull - 1, 0, None), axis=-1)[..., 0]
-    right = np.take_along_axis(a, np.clip(jfull + 1, 0, None), axis=-1)[..., 0]
+    right = np.take_along_axis(a, np.clip(jfull + 1, 0, last), axis=-1)[..., 0]
     peak = np.take_along_axis(a, jfull, axis=-1)[..., 0]
     is_peak = (peak > left) & (peak > right) & (peak > 0.0)
 
@@ -404,46 +400,6 @@ def spectral_at_ef_from_bands(band_e: np.ndarray, band_w: np.ndarray,
     return out
 
 
-def orbital_fraction_at_peak(band_orb: Optional[np.ndarray],
-                              band_e: np.ndarray, valid: np.ndarray,
-                              e_star: np.ndarray) -> Optional[np.ndarray]:
-    """每个 k 上"主峰那条带"的**轨道成分**(归一化)。
-
-    参数
-    ----
-    band_orb : (n_band, n1, n2, norb) 逐轨道权重, 或 None
-    band_e   : (n_band, n1, n2) 逐带能量
-    valid    : (n_band, n1, n2) 有效位掩码
-    e_star   : (n1, n2) 脊顶场
-
-    返回 (n1, n2, norb) 的成分(每个 k 上权重和为 1); band_orb 为 None 时返回 None。
-
-    ⚠ 逐轨道权重之和**不等于**总权重(交叉项)⇒ 成分按逐轨道权重自身归一化。
-    """
-    if band_orb is None:
-        return None
-    bo = np.asarray(band_orb, dtype=float)
-    be = np.asarray(band_e, dtype=float)
-    va = np.asarray(valid, dtype=bool)
-    es = np.asarray(e_star, dtype=float)
-    n_band, n1, n2, n_orb = bo.shape
-    out = np.full((n1, n2, n_orb), np.nan)
-    for i in range(n1):
-        for j in range(n2):
-            if not np.isfinite(es[i, j]):
-                continue
-            ok = va[:, i, j] & np.isfinite(be[:, i, j])
-            if not ok.any():
-                continue
-            idx = np.nonzero(ok)[0]
-            b = idx[int(np.argmin(np.abs(be[idx, i, j] - es[i, j])))]
-            w = bo[b, i, j]
-            tot = float(w.sum())
-            if tot > 0:
-                out[i, j] = w / tot
-    return out
-
-
 def symmetrize_field(field: np.ndarray, fx: np.ndarray, fy: np.ndarray,
                      ops: SymmetryOps, tol: float = 1e-6) -> np.ndarray:
     """按点群轨道平均一个二维场(NaN-safe)。
@@ -461,27 +417,32 @@ def symmetrize_field(field: np.ndarray, fx: np.ndarray, fy: np.ndarray,
     """
     field = np.asarray(field, dtype=float)
     n1, n2 = field.shape
-    gx, gy = np.meshgrid(np.asarray(fx), np.asarray(fy), indexing="ij")
+    fx = np.asarray(fx, dtype=float)
+    fy = np.asarray(fy, dtype=float)
+    dfx, dfy = _grid_spacing(fx, fy)
+    gx, gy = np.meshgrid(fx, fy, indexing="ij")
     frac = np.column_stack([gx.ravel(), gy.ravel(), np.zeros(n1 * n2)])
     vals = field.ravel()
     n_ops = int(np.asarray(ops.rotations).shape[0])
-    idx = np.zeros((n1 * n2, n_ops), dtype=int)
-    ok = np.zeros((n1 * n2, n_ops), dtype=bool)
+    # 先按**网格**筛选操作: 只有把每个格点都映回网格的操作才参与。
+    # ⚠ 索引必须从 fx[0]/fy[0] 量起 —— Gamma 与 MP 网格的起点不同。
+    kept_idx: List[np.ndarray] = []
     for o in range(n_ops):
         img = ops.apply(frac, o)
-        ii = np.rint(img[:, 0] * n1).astype(int) % n1
-        jj = np.rint(img[:, 1] * n2).astype(int) % n2
-        dx = np.abs(img[:, 0] - ii / n1)
+        ii = np.rint((img[:, 0] - fx[0]) / dfx).astype(int) % n1
+        jj = np.rint((img[:, 1] - fy[0]) / dfy).astype(int) % n2
+        dx = np.abs(img[:, 0] - fx[ii])
         dx = np.minimum(dx, 1.0 - dx)
-        dy = np.abs(img[:, 1] - jj / n2)
+        dy = np.abs(img[:, 1] - fy[jj])
         dy = np.minimum(dy, 1.0 - dy)
-        ok[:, o] = np.hypot(dx, dy) < tol
-        idx[:, o] = ii * n2 + jj
+        if np.all(np.hypot(dx, dy) < tol):
+            kept_idx.append(ii * n2 + jj)
     out = np.full(n1 * n2, np.nan)
     for i in range(n1 * n2):
         # ⚠ **恒含自身**: 若没有操作把网格映到自身(例如网格与点群不兼容),
         #   轨道会是空的 ⇒ 全场变 NaN。自身就是恒等操作的作用。
-        members = np.unique(np.concatenate(([i], idx[i, ok[i]])))
+        members = np.unique(np.concatenate(
+            ([i], *[idx[i:i + 1] for idx in kept_idx])))
         v = vals[members]
         v = v[np.isfinite(v)]
         if v.size:
@@ -489,31 +450,94 @@ def symmetrize_field(field: np.ndarray, fx: np.ndarray, fy: np.ndarray,
     return out.reshape(n1, n2)
 
 
+def _sample_periodic_bilinear(field: np.ndarray, fx: np.ndarray, fy: np.ndarray,
+                              points: np.ndarray) -> np.ndarray:
+    """在规则网格上对场做**周期双线性**取样(点用分数坐标给出)。
+
+    四个角点里只要有一个是 NaN ⇒ 该点返回 NaN(与 :func:`_bilinear` 同口径)。
+    网格首点用 ``fx[0]``/``fy[0]`` 作原点 ⇒ 对 Gamma 网格与 MP 网格都成立。
+    """
+    field = np.asarray(field, dtype=float)
+    n1, n2 = field.shape
+    fx = np.asarray(fx, dtype=float)
+    fy = np.asarray(fy, dtype=float)
+    dfx, dfy = _grid_spacing(fx, fy)
+    pts = np.atleast_2d(np.asarray(points, dtype=float))
+    u = (pts[:, 0] - fx[0]) / dfx
+    v = (pts[:, 1] - fy[0]) / dfy
+    i0 = np.floor(u).astype(int) % n1
+    j0 = np.floor(v).astype(int) % n2
+    fu = u - np.floor(u)
+    fv = v - np.floor(v)
+    i1 = (i0 + 1) % n1
+    j1 = (j0 + 1) % n2
+    c00 = field[i0, j0]
+    c10 = field[i1, j0]
+    c01 = field[i0, j1]
+    c11 = field[i1, j1]
+    val = (c00 * (1 - fu) * (1 - fv) + c10 * fu * (1 - fv)
+           + c01 * (1 - fu) * fv + c11 * fu * fv)
+    ok = (np.isfinite(c00) & np.isfinite(c10)
+          & np.isfinite(c01) & np.isfinite(c11))
+    return np.where(ok, val, np.nan)
+
+
 def dispersion(field: np.ndarray, ops: SymmetryOps,
-               b_prim: np.ndarray) -> Tuple[float, float]:
+               b_prim: np.ndarray, *, fx: Optional[np.ndarray] = None,
+               fy: Optional[np.ndarray] = None) -> Tuple[float, float]:
     """A(k,E_F) 在点群各操作下的相对离散度 δ(R) —— (最大值, 平均值)。
 
     δ(R) = max_k |A(k,E_F) − A(Rk,E_F)| / max_k A(k,E_F)
 
     对每个操作 R 取全部 k 上的最大偏差, 再除以场的最大值。
-    δ=0 ⇒ 场在该点群下协变; δ=1 ⇒ 有一个谱峰被映到零权重。
+    δ=0 ⇒ 场在该点群下协变; δ=1 ⇒ 一个谱峰被映到零权重。
 
-    ⚠ 约定与论文一致: 操作作用到**分数坐标**是 k @ R^-1 + t(倒空间的伴随是
-       R^-1 而不是 R.T —— 分数基下的算符不是正交阵)。
+    ⚠ 约定与论文一致: 操作作用到**分数坐标**是 k @ R^-1(倒空间的伴随是
+       R^-1 而不是 R.T —— 分数基下的算符不是正交阵)。空间群的实空间平移 t
+       **不**作用到 k 上(它只贡献相位; 加上它会在 1H-NbSe₂ 上丢掉一半操作,
+       把六重背景压成二重)。
+    ⚠ 像点用**周期双线性**取样, 不按最近邻四舍五入: 把 k 映到网格点之间的
+      操作(网格不被该操作保持, 例如粗网格上的 C3)上, 最近邻会静默取错值。
+      Gamma 网格与 MP 网格都通过 ``fx``/``fy`` 给出(缺省 = Gamma)。
+
+    ``b_prim`` 保留在签名里(旧 API), 不参与计算。
     """
     field = np.asarray(field, dtype=float)
     n1, n2 = field.shape
-    idx = np.arange(n1 * n2)
-    frac = np.stack([(idx // n2) / n1, (idx % n2) / n2, np.zeros_like(idx, float)], 1)
+    if fx is None:
+        fx = np.arange(n1) / n1
+    if fy is None:
+        fy = np.arange(n2) / n2
+    fx = np.asarray(fx, dtype=float)
+    fy = np.asarray(fy, dtype=float)
+    if fx.size != n1 or fy.size != n2:
+        raise ValueError(
+            f"fx/fy 的长度 ({fx.size}, {fy.size}) 与场的形状 {(n1, n2)} 不一致")
+    gx, gy = np.meshgrid(fx, fy, indexing="ij")
+    frac = np.column_stack([gx.ravel(), gy.ravel(), np.zeros(gx.size)])
     vals = field.ravel()
+    dfx, dfy = _grid_spacing(fx, fy)
     devs: List[float] = []
-    for r in np.asarray(ops.rotations):
-        f2 = frac @ rotation_inverse(r)
-        i2 = np.rint(f2[:, 0] * n1).astype(int) % n1
-        j2 = np.rint(f2[:, 1] * n2).astype(int) % n2
-        devs.append(float(np.abs(vals - vals[i2 * n2 + j2]).max()))
+    for o in range(int(np.asarray(ops.rotations).shape[0])):
+        img = ops.apply(frac, o)                 # k @ R^-1(不加实空间 t)
+        # 落在网格点上的像**逐位取原值**(不经过插值), 其余像才用双线性 ——
+        # 这样"操作保持网格"的常见情形与旧的精确算法逐位一致。
+        i2 = np.rint((img[:, 0] - fx[0]) / dfx).astype(int) % n1
+        j2 = np.rint((img[:, 1] - fy[0]) / dfy).astype(int) % n2
+        dx = np.abs(img[:, 0] - fx[i2])
+        dx = np.minimum(dx, 1.0 - dx)
+        dy = np.abs(img[:, 1] - fy[j2])
+        dy = np.minimum(dy, 1.0 - dy)
+        on_grid = (dx < 1e-9) & (dy < 1e-9)
+        shifted = _sample_periodic_bilinear(field, fx, fy, img)
+        if on_grid.any():
+            shifted = np.where(on_grid, field[i2, j2], shifted)
+        ok = np.isfinite(vals) & np.isfinite(shifted)
+        if not ok.any():
+            continue
+        devs.append(float(np.abs(vals[ok] - shifted[ok]).max()))
     mx = float(np.nanmax(field))
-    if not mx > 0:
+    if not mx > 0 or not devs:
         return 0.0, 0.0
     return float(np.max(devs) / mx), float(np.mean(devs) / mx)
 
@@ -611,14 +635,19 @@ def _bilinear(field: np.ndarray, fx: np.ndarray, fy: np.ndarray,
               x: float, y: float) -> float:
     """周期双线性插值(分数坐标)。
 
+    ⚠ 原点必须用 ``fx[0]``/``fy[0]``: Gamma 网格从 0 开始, MP 网格从
+       0.5/n 开始 —— 不减原点会让 MP 网格上的插值整体差半格。
+
     ⚠ 参与的四个格点里**只要有一个是 NaN**, 结果就是 NaN —— 这样被闸门
        挡掉的区域不会在插值后"漏回来"。
     """
     field = np.asarray(field, dtype=float)
     n1, n2 = field.shape
+    fx = np.asarray(fx, dtype=float)
+    fy = np.asarray(fy, dtype=float)
     dfx, dfy = _grid_spacing(fx, fy)
-    u = (float(x) % 1.0) / dfx
-    v = (float(y) % 1.0) / dfy
+    u = ((float(x) - fx[0]) % 1.0) / dfx
+    v = ((float(y) - fy[0]) % 1.0) / dfy
     i0 = int(np.floor(u)) % n1
     j0 = int(np.floor(v)) % n2
     i1 = (i0 + 1) % n1
@@ -644,7 +673,12 @@ def lattice_kernel(b2d: np.ndarray, sigma: float,
     ⇒ 核在点群下**严格协变**。若用"分数坐标里的方形窗口", 剪切型的 C3 会把
     方窗变成平行四边形 ⇒ 协变性被破坏。
     """
-    r_max = int(np.ceil(rmax * sigma / np.linalg.norm(b2d[0]))) + 1
+    # 索引上界: 任一整数偏移 (a,b) 的笛卡尔长度 ≥ σ_min·max(|a|,|b|)
+    # (σ_min = b2d 的最小奇异值) ⇒ 取 r/σ_min 才保证不漏掉应参与的偏移。
+    # 用 |b1| 会在斜交/各向异性的倒格矢基上截断核(破坏严格的点群协变)。
+    sigma_min = float(np.linalg.svd(np.asarray(b2d, dtype=float),
+                                    compute_uv=False).min())
+    r_max = int(np.ceil(rmax * sigma / sigma_min)) + 1
     di, dj, w = [], [], []
     for a in range(-r_max, r_max + 1):
         for b in range(-r_max, r_max + 1):
@@ -788,8 +822,9 @@ def velocity_to_si(grad_frac: np.ndarray, b2d: np.ndarray) -> np.ndarray:
     grad_frac : (n, 2) 分数坐标下的梯度 (eV)
     b2d : (2,2) 原胞倒格矢的前两行(单位 1/Å)
 
-    E(k_frac) = E(k_frac · B) ⇒ ∇_k E = ∇_k_frac · B⁻¹(**不是**乘 |B|:
-    分数基下的倒格矢不正交, 只有正交基才成立)。
+    E(k_frac) = E(k_frac · B) ⇒ ∇_k E = ∇_k_frac · B⁻ᵀ(**不是** B⁻¹,
+    也**不是**乘 |B|: 分数基下的倒格矢不正交。k_cart = k_frac·B ⇒
+    按行向量链式法则 ∂E/∂k_frac = (∂E/∂k_cart)·Bᵀ)。
 
     ⚠ **单位**: ``b2d`` 的数值是 1/Å(见 ``geometry.reciprocal``: B = 2π·(叉积/体积)
     ⇒ 数值就是物理的 1/Å), 故 ∇_k E 的单位是 eV·Å。于是
@@ -803,7 +838,7 @@ def velocity_to_si(grad_frac: np.ndarray, b2d: np.ndarray) -> np.ndarray:
     grad = np.asarray(grad_frac, dtype=float)
     grad = grad.reshape(1, 2) if grad.ndim == 1 else grad.reshape(-1, 2)
     b_inv = np.linalg.inv(b2d)
-    grad_cart = grad @ b_inv                      # (n, 2) 单位 eV·Å
+    grad_cart = grad @ b_inv.T                    # (n, 2) 单位 eV·Å
     hbar = 6.582119569e-16                          # eV·s
     m_per_angstrom = 1.0e-10                       # 1 Å = 1e-10 m
     return np.linalg.norm(grad_cart, axis=1) / hbar * m_per_angstrom

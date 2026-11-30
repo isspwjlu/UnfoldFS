@@ -1,25 +1,22 @@
-"""论文图 7: 体相 1T-TaS2 **CDW 态**的反折叠能带(有隙)。
+"""论文图: 体相 1T-TaS2 **CDW 态**的反折叠谱(有隙)。
 
 CDW 态把原胞的平移对称性破坏掉, 于是:
   * 它**不是**原胞的整数倍超胞(只是相容), 所以没有"原胞直算"可以对照;
-  * 反折叠的原子对应不再精确(原子被挪开了)⇒ 用**未畸变**的同胞结构做对应。
+  * 反折叠的原子对应不再精确(原子被挪开了)。
 
-两个面板, 同一份 VASP 计算、同一套 k 路径、同一个 E_F:
+**只画一幅**: ``full`` 模式(``--full`` 给的 .dat)。超胞的每条带只出现一次,
+颜色 = 该态在**路径点匹配候选**上的谱权重（对唯一归属的态它等于单候选
+主导度；对共享态它小于主导度——正文引用的 0.41 是 max 主导度）。
+CDW 态不是原胞平移的本征态, 权重摊在 13 个候选之间, 于是亮暗差别把
+"涂抹"直接显示出来。
 
-(a) **assign 模式**: 每条超胞态只归到权重最大的那个候选原胞动量
-    ⇒ 这就是通常说的"展开能带", 带是干净的;
-(b) **full 模式**: 每条态在**全部**候选原胞动量上的权重都画出来
-    ⇒ 展开**谱**。CDW 态不是原胞平移的本征态, 它的权重摊在 13 个候选动量上
-    (单-G 主导度 0.49, 金属态是 0.74)⇒ 谱被抹开。
-
-CDW 态的 13 个副本是**简并**的 ⇒ "每条态只归到一个原胞动量"(assign)的画法
-对这个态没有意义(会碎成片段), 所以本图**只画 full 模式的一幅**:
-每个态在全部候选原胞动量上的权重, 呈横向条纹。
+``--assign`` 参数只为与旧命令行兼容而保留, 本图不再画 assign 面板:
+13 个副本是简并的, "每条态只归到一个原胞动量"的画法会碎成片段。
 
 用法:
-  python paper_fig_cdw.py --ef 5.370113 \
+  python paper_fig_cdw.py --ef 5.389338 \
       --assign cdw39_unfolded_assign.dat --full cdw39_unfolded.dat \
-      --labels "$\Gamma$:0,M:...,K:..." --out fig6_cdw.pdf
+      --labels "$\Gamma$:0,M:1.080,K:1.703,..." --out fig7_cdw39.pdf
 """
 from __future__ import annotations
 
@@ -79,8 +76,13 @@ def build(ef, assign_dat, full_dat, labels, out, png=None, e_min=-1.0,
     for row, (d, e, w, title) in enumerate(rows):
         ax = fig.add_subplot(gs[row, 0])
         # heatmap_panel 的 lo/hi 是**绝对能量**(画的是 E-E_F) ⇒ 相对窗口加回 E_F
+        # ⚠ 颜色必须用**绝对**权重: heatmap_panel 缺省会按"画窗内接触带的
+        # 最大权重"归一(实测 CDW 数据窗内 wmax=0.9085 ⇒ 色标 1 对应真实
+        # w≈0.91, 正文引用的主导度 0.41 在图上读出 0.45)。平面波权重本身
+        # 就在 0..1(完备性 Σ=1) ⇒ 直接传 wcol 绕开归一, 色标 0..1 是真的。
         im = heatmap_panel(ax, d, e, w, ef, ef + e_min, ef + e_max, sigma,
-                           cmap=CMAP, rasterized=True)
+                           cmap=CMAP, rasterized=True,
+                           wcol=np.clip(np.asarray(w, dtype=float), 0.0, 1.0))
         if title:
             ax.set_title(title, fontsize=S.FS_TITLE)
         ax.set_ylabel(r"$E-E_F$  (eV)")
@@ -97,10 +99,15 @@ def build(ef, assign_dat, full_dat, labels, out, png=None, e_min=-1.0,
     cax.set_xticks([])
     cax.set_yticks([0.0, 1.0])
     cax.set_yticklabels(["0", "1"])
+    # 刻度标签放色条**右侧**(画布右缘有空白): 放在左侧会压住面板最右列的数据
+    # (与 paper_fig_fs_field.py 同一个坑)。
+    cax.yaxis.set_ticks_position("right")
     cax.tick_params(labelsize=7, length=2, pad=2)
     for sp in cax.spines.values():
         sp.set_visible(False)
-    cax.set_ylabel(r"$w$", fontsize=8, rotation=270, labelpad=12, va="bottom")
+    # "$w$" 写在色条**上方**(set_title): set_ylabel + rotation=270 会被 matplotlib
+    # 锚在色条垂直中点、再被 labelpad 推进面板里 —— 渲染出来就是压数据的"幽灵 M"。
+    cax.set_title(r"$w$", fontsize=8, pad=3)
 
     fig.subplots_adjust(left=0.105, right=0.940, top=0.96, bottom=0.075)
     S.save(fig, out, png_preview=png)

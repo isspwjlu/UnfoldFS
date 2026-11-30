@@ -3,9 +3,8 @@
 为什么需要它: 反折叠的**严格谱权重**是
     w(k') = |⟨k'|Ψ_K⟩|² = Σ_g |C(g + k' - K)|²,
 其中 c 是超胞态在平面波基 |K+G⟩ 上的系数 —— 这正是 Popescu--Zunger 的构造。
-用 PROCAR 的分波系数去逼近这个重叠是可行的(本项目的原做法), 但那不是严格的谱权重:
-分波基非正交、不完备, 权重只在单次计算内相对可比, 而且引入了一个额外的
-"代表原子平均"步骤(见论文 §II.B)。
+平面波基正交完备, 这是唯一能给出**严格**谱权重的投影基(分波基非正交、
+不完备, 权重只在单次计算内相对可比)。
 
 **文件布局**(实测 VASP 6.6.0, 全部按记录读, 每个记录 recl 字节):
     记录 0      recl, nspin, rtag                (float64)
@@ -47,7 +46,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
-from typing import Iterator, List, Optional, Tuple
+from typing import Iterator, Optional, Tuple
 
 import numpy as np
 

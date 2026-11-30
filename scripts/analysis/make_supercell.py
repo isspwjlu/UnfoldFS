@@ -30,7 +30,8 @@ elif "x" in SPEC:                   # 对角形式 3x1x1
     d = [int(x) for x in SPEC.split("x")]
     assert len(d) == 3, d
     M = np.diag(d).astype(int)
-else:
+else:                                # 单个整数 N -> NxNx1
+    N = int(SPEC)
     M = np.diag([N, N, 1]).astype(int)
 NSUP = int(round(abs(np.linalg.det(M))))
 

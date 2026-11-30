@@ -54,9 +54,15 @@ def read_poscar(path: str) -> Structure:
             f"{os.path.basename(path)} 被截断: 只有 {len(lines)} 行, "
             "至少需要 8 行(晶格 3 行 + 缩放 + 元素符号 + 原子数 + 坐标模式)")
     scale = float(lines[1].split()[0])
-    lattice = np.array(
+    raw = np.array(
         [[float(x) for x in lines[i].split()[:3]] for i in (2, 3, 4)]
-    ) * scale
+    )
+    # 负的 scale = 目标晶胞体积(VASP 约定): 先把基矢缩放到该体积。
+    if scale < 0:
+        s = (abs(scale) / abs(np.linalg.det(raw))) ** (1.0 / 3.0)
+    else:
+        s = scale
+    lattice = raw * s
     if _looks_like_counts(lines[5]):
         raise ValueError(
             f"{os.path.basename(path)} 看起来是 **VASP-4 格式**(第 6 行是原子数"
@@ -65,17 +71,20 @@ def read_poscar(path: str) -> Structure:
             "请在 POSCAR 里补上元素符号行(VASP-5 格式)。")
     symbols = lines[5].split()
     counts = [int(x) for x in lines[6].split()]
-    mode = lines[7].strip()
     idx = 8
-    if mode.lower().startswith("s"):          # Selective dynamics
+    if lines[7].strip().lower().startswith("s"):      # Selective dynamics
         idx = 9
-    cartesian = mode.lower().startswith("c")
+    # 坐标模式在 Selective dynamics 的**下一行**; 只看第 8 行会把
+    # "Selective dynamics + Cartesian" 误当成分数坐标。
+    mode = lines[idx - 1].strip()
+    cartesian = mode.lower().startswith(("c", "k"))
     inv = np.linalg.inv(lattice)
     positions, species = [], []
     for sym, n in zip(symbols, counts):
         for _ in range(n):
             p = np.array([float(x) for x in lines[idx].split()[:3]])
-            positions.append(p @ inv if cartesian else p)
+            # POSCAR 的笛卡尔坐标与基矢乘**同一个** scale ⇒ 用 p·s 再换基
+            positions.append((p * s) @ inv if cartesian else p)
             species.append(sym)
             idx += 1
     return Structure(lattice, np.array(positions), tuple(species))
@@ -228,16 +237,21 @@ class SymmetryOps:
     def apply(self, k_prim: np.ndarray, op_index: int) -> np.ndarray:
         """对称操作作用到**原胞分数坐标**的 k 上(行向量约定)。
 
-        k' = k @ R^-1 + t
+        k' = k @ R^-1
 
         ⚠ 倒空间的伴随是 **R^-1**, 不是 R.T: 分数基下的算符不是正交阵,
         "R 的转置 = R 的逆"只对笛卡尔正交阵成立。笛卡尔几何真值裁决
         (12 个操作 × 多个 k): k@R^-1 一致 48/48, k@R.T 只有 16/48。
         见 docs/algorithms.md §1.2 与 tests/test_geometry.py 的回归测试。
+
+        ⚠ **实空间平移 t 不作用到 k 上**: 空间群操作 {R|t} 把 Bloch 态
+        |k⟩ 映到 |Rk⟩(t 只贡献相位 e^{ik·t}, 不改变约化 k)。把 t 加到 k 上
+        会在非简单空间群/原点偏离时丢掉一半操作(实测 1H-NbSe₂ 的
+        t=(0,0,0.997) 使 12 个操作只剩 6 个可用, 背景退化成二重)。
+        ``translations`` 只保留作记录/实空间用途。
         """
         r = self.rotations[op_index]
-        t = self.translations[op_index]
-        return np.mod(k_prim @ rotation_inverse(r) + t, 1.0)
+        return np.mod(k_prim @ rotation_inverse(r), 1.0)
 
 
 def rotation_inverse(r: np.ndarray) -> np.ndarray:

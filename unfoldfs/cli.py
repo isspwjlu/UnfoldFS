@@ -39,7 +39,7 @@ from .band import (assemble_band, dedup_k_points, path_distances, path_labels,
 from .expand import (build_spectral_function, expand_to_full_grid,
                      symmetrize_spectral_function)
 from .fs import (crest_curves, crest_field, dispersion, fermi_velocity,
-                 load_spectral_npz, orbital_fraction_at_peak,
+                 load_spectral_npz,
                  spectral_at_ef_from_bands, spectral_curves,
                  symmetrize_field, velocity_to_si, verify_fermi_surface)
 from .fsout import (band_edges, has_fermi_crossing, make_e_grid,
@@ -51,9 +51,9 @@ from .geometry import (common_symmetry_ops_detailed, primitive_symmetry_ops,
 from .grid import (GridSpec, build_grid_map, choose_grid_points,
                    filter_ops_by_grid_detailed, load_grid_map,
                    primitive_grid_points, save_grid_map, write_kpoints)
-from .unfold import (build_atom_copies, unfold_supercell,
-                     unfold_supercell_plane_waves)
-from .vaspio import BandData, read_doscar_fermi, read_eigenval, read_procar
+from .unfold import unfold_supercell_plane_waves
+from .vaspio import BandData, read_doscar_fermi, read_eigenval
+from .wfc import read_wavecar_header
 
 __all__ = ["main", "cmd_gen", "cmd_unfold", "cmd_band", "cmd_info"]
 
@@ -171,7 +171,7 @@ class _IncarContext:
     """INCAR 建议文本需要的"体系与计算规模"信息(gen 与 band 共用)。
 
     抽出来是为了让**能带路径**那条流水线复用同一套 INCAR 生成逻辑
-    (ISYM=0 / LORBIT=12 / ISMEAR=1 / SIGMA=0.2 / NBANDS 余量 …) ——
+    (ISYM=0 / LWAVE=.TRUE. / ISMEAR=1 / SIGMA=0.2 / NBANDS 余量 …) ——
     复制一份的话, 两边的硬要求迟早会走偏。
     """
     n_k: int          # 实际计算的 k 点数
@@ -184,10 +184,10 @@ def _incar_suggested(ctx: _IncarContext, n_bands: int, encut: float, kpar: int,
                      unknown_species: Sequence[str]) -> str:
     """给出建议的 INCAR 文本。
 
-    其中 ``ISYM = 0`` 与 ``LORBIT = 12`` 是**硬要求**:
+    其中 ``ISYM = 0`` 与 ``LWAVE = .TRUE.`` 是**硬要求**:
       * ISYM=0: 否则 VASP 把显式 k 点表按对称性归约到不可约部分, k 点的个数
         与顺序都会变, 反折叠的映射随之失效;
-      * LORBIT=12: PROCAR 必须带复投影系数(相位), LORBIT=11 不写相位。
+      * LWAVE=.TRUE.: 平面波路线要读 WAVECAR 的平面波系数, VASP 默认不写出它。
     """
     head = [
         "# unfoldfs 建议的 INCAR",
@@ -197,8 +197,8 @@ def _incar_suggested(ctx: _IncarContext, n_bands: int, encut: float, kpar: int,
         "# ISYM = 0 必须保留: 否则 VASP 会把显式 k 点表按对称性归约, "
         "k 点的个数与顺序都会变,",
         "#   反折叠的 (k 点 -> 候选 G) 映射随之失效。",
-        "# LORBIT = 12 必须保留: PROCAR 需要复投影系数(相位), "
-        "LORBIT=11 不写相位。",
+        "# LWAVE = .TRUE. 必须保留: 展开要读 WAVECAR 的平面波系数, "
+        "VASP 默认不写出 WAVECAR。",
         "# ISMEAR = 1 + SIGMA = 0.2 是 VASP 默认值: 每个 k 点只需几次 DAV "
         "迭代(实测单核机器上: 9 原子超胞 ~6 s/k 点, 27 原子超胞 ~2 min/k 点)。",
         "#   展宽只影响带边占据数(带隙体系的带边占据数必然是 0.98 这类小数), "
@@ -228,7 +228,6 @@ def _incar_suggested(ctx: _IncarContext, n_bands: int, encut: float, kpar: int,
         "ISMEAR = 1",
         "SIGMA = 0.2",
         "EDIFF = 1E-6",
-        "LORBIT = 12",
         "LWAVE = .TRUE.",
         "LCHARG = .FALSE.",
         "IBRION = -1",
@@ -382,7 +381,8 @@ def _read_eigenval_needed(run_dir: str, mode) -> BandData:
 
     * E_F 的**选取**只有 ``auto``/``vbm`` 需要 EIGENVAL 的**占据数**
       (VBM/CBM + 金属判据); 数值/``doscar`` 模式不需要它;
-    * 但**反折叠本身**需要 EIGENVAL 的**带能量** —— PROCAR 里没有能量。
+    * 但**反折叠本身**需要 EIGENVAL 的**带能量** —— WAVECAR 的头里虽有
+      特征值, 展开的能量轴统一以 EIGENVAL 为准。
 
     ⇒ EIGENVAL 缺失时必须说清"缺的是哪一部分", 而不是甩一个裸的
     ``[Errno 2] No such file or directory: ...EIGENVAL``。
@@ -395,7 +395,7 @@ def _read_eigenval_needed(run_dir: str, mode) -> BandData:
             f"--ef {mode} 需要 EIGENVAL 的占据数(求 VBM/CBM 与判金属), "
             f"但 {path} 不存在。")
     raise ValueError(
-        f"反折叠需要 EIGENVAL 的**带能量**(PROCAR 里没有能量), "
+        f"反折叠需要 EIGENVAL 的**带能量**, "
         f"但 {path} 不存在。\n"
         f"      注意: E_F 的选取本身不需要 EIGENVAL(--ef {mode} 已经给了明确的 "
         f"E_F), 但带能量只有 EIGENVAL 里有。")
@@ -436,34 +436,21 @@ def _min_dominance(args) -> float:
     return MIN_DOMINANCE if v is None else float(v)
 
 
-def _print_convention_line(unfolded, det: int, plane_wave: bool = False) -> None:
-    """打印相位约定那一行 —— 直通模式(det(M)=1)下**没有**约定可择优。
+def _print_convention_line(unfolded, det: int) -> None:
+    """打印权重定义那一行。
 
-    直通模式不能打印"单 G 主导度 nan"(那是个填充值, 不是分数), 也不该
-    打印 s1/s2(没有择优发生过)⇒ 换成一行说清模式与权重定义的话。
-
-    平面波路线同样**没有相位约定**(权重是模方, 与态的整体相位无关)⇒ 同样
-    换成一行说清权重定义的话。
+    平面波路线**没有相位约定**(权重是模方, 与态的整体相位无关)⇒ 打印一行
+    说清权重定义与单 G 主导度。
     """
-    if det == 1:
-        print("模式          : 原胞直通 (det(M)=1 —— 不做展开; "
-              "权重 = Σ_{ion,lm}|c|², 与超胞展开模式的 Bloch-character G 投影不是"
-              "同一个定义)")
-        return
-    if plane_wave:
-        print("权重定义      : 平面波严格谱权重 Σ_g |C(g + k' - K)|² "
-              "(Popescu--Zunger 附录 Eq. A8; 完备性 Σ_k' w = 1) —— "
-              "**无相位约定**(权重是模方, 与态的整体相位无关); "
-              f"单 G 主导度 {unfolded.dominance:.4f}")
-        return
-    print(f"相位约定      : s1 = {unfolded.s1:+d}, s2 = {unfolded.s2:+d} "
-          f"(单 G 主导度 {unfolded.dominance:.4f})")
+    print("权重定义      : 平面波严格谱权重 Σ_g |C(g + k' - K)|² "
+          "(Popescu--Zunger 附录 Eq. A8; 完备性 Σ_k' w = 1) —— "
+          "**无相位约定**(权重是模方, 与态的整体相位无关); "
+          f"单 G 主导度 {unfolded.dominance:.4f}")
 
 
 def _write_spectral_npz(path: str, expanded, b_prim: np.ndarray, e_f: float, *,
                         vbm: float, cbm: float, e_grid: np.ndarray, sigma: float,
-                        symmetrize=None, ops=None,
-                        orbital_labels=None) -> None:
+                        symmetrize=None, ops=None, provenance=None) -> None:
     """写 ``A(k,E).npz``; 给定 ``symmetrize`` 时把文件里的 A 换成**对称化后**的。
 
     ``fsout.write_spectral_npz`` 自己从 ``expanded`` 重算 A(k,E) —— 而对称化是
@@ -476,11 +463,10 @@ def _write_spectral_npz(path: str, expanded, b_prim: np.ndarray, e_f: float, *,
 
     ``ops``: 对称化用的对称操作(缺省 = 原胞完整点群, 见
     ``expand.symmetrize_spectral_function``)。
-    ``orbital_labels``: 轨道名(PROCAR 表头读出的), 随逐轨道权重一起落盘。
     """
     write_spectral_npz(path, expanded, b_prim, e_f, vbm=vbm, cbm=cbm,
                        e_grid=e_grid, sigma=sigma,
-                       orbital_labels=orbital_labels)
+                       provenance=provenance)
     if symmetrize is None:
         return
     a = symmetrize_spectral_function(
@@ -492,7 +478,7 @@ def _write_spectral_npz(path: str, expanded, b_prim: np.ndarray, e_f: float, *,
 
 
 def cmd_unfold(args: argparse.Namespace) -> int:
-    """读 VASP 输出 -> 反折叠 -> 对称扩展 -> 写费米面文件。"""
+    """读 VASP 输出 -> 反折叠(平面波路线) -> 对称扩展 -> 写费米面文件。"""
     run_dir = args.dir
     supercell = args.supercell or os.path.join(run_dir, "POSCAR")
     primcell = args.primcell or os.path.join(run_dir, "PRIMCELL.vasp")
@@ -520,17 +506,9 @@ def cmd_unfold(args: argparse.Namespace) -> int:
                   f"费米面会缺态。请在 INCAR 里加大 NBANDS(建议 "
                   f"unfoldfs gen --nbands 覆盖)。", file=sys.stderr)
 
-    wavecar = getattr(args, "wavecar", None)
-    if wavecar is None:
-        procar = read_procar(os.path.join(run_dir, "PROCAR"))
-        if procar.kpoints.shape[0] != gm.n_k:
-            raise ValueError(
-                f"PROCAR 里的 k 点数 {procar.kpoints.shape[0]} != grid_map 记录 "
-                f"{gm.n_k}。请确认 PROCAR 与 EIGENVAL 出自同一次计算。")
-    else:
-        if not os.path.exists(wavecar):
-            raise ValueError(f"WAVECAR 不存在: {wavecar}")
-        procar = None
+    wavecar = args.wavecar
+    if not os.path.exists(wavecar):
+        raise ValueError(f"WAVECAR 不存在: {wavecar}")
 
     dos_path = os.path.join(run_dir, "DOSCAR")
     need_dos = str(args.ef).strip().lower() in ("auto", "doscar", "dos")
@@ -546,10 +524,6 @@ def cmd_unfold(args: argparse.Namespace) -> int:
     sc = read_poscar(supercell)
     tr = resolve_transform(sc, prim, read_transmat(transmat))
     _check_grid_map_consistency(gm, tr, prim, sc)
-    # 原子副本表只有轨道投影路线用得到(平面波路线的权重只依赖平面波系数
-    # 与倒格矢)⇒ 惰性构造, 否则畸变超胞(CDW、缺陷)会在这里就报
-    # "原子副本匹配失败", 而平面波路线根本不需要原子对应。
-    copies = None if wavecar is not None else build_atom_copies(prim, sc, tr)
     b_prim = reciprocal(prim.lattice)
     b_super = reciprocal(sc.lattice)
 
@@ -594,25 +568,13 @@ def cmd_unfold(args: argparse.Namespace) -> int:
         if status in ("near", "warn"):
             print(f"提示: {message}", file=sys.stderr)
 
-    # 展开必须传 gm.k_super(去重后的超胞 k), 不是 IR 点列表
-    if wavecar is not None:
-        # 平面波路线: 严格谱权重, 无相位约定, 无代表原子平均
-        unfolded = unfold_supercell_plane_waves(
-            band, wavecar, tr, tr.m_eff, prim.lattice,
-            prim.positions @ prim.lattice, b_prim, b_super, gm.k_super,
-            strict_dominance=args.strict_dominance,
-            min_dominance=_min_dominance(args))
-        if getattr(args, "orbitals", False):
-            raise ValueError(
-                "平面波路线暂不提供逐轨道权重(轨道分辨来自 PROCAR 的分波)。"
-                "要轨道分辨请走 PROCAR 路线, 或在两条路线上都跑一遍。")
-    else:
-        unfolded = unfold_supercell(
-            band, procar, tr, copies, tr.m_eff, prim.lattice,
-            prim.positions @ prim.lattice, b_prim, b_super, gm.k_super,
-            strict_dominance=args.strict_dominance,
-            with_orbitals=getattr(args, "orbitals", False),
-            min_dominance=_min_dominance(args))
+    # 展开必须传 gm.k_super(去重后的超胞 k), 不是 IR 点列表。
+    # 平面波路线: 严格谱权重, 无相位约定, 无代表原子平均, 不需要原子对应。
+    unfolded = unfold_supercell_plane_waves(
+        band, wavecar, tr, tr.m_eff, prim.lattice,
+        prim.positions @ prim.lattice, b_prim, b_super, gm.k_super,
+        strict_dominance=args.strict_dominance,
+        min_dominance=_min_dominance(args))
     expanded = expand_to_full_grid(unfolded, gm)
 
     # ★ 点群轨道对称化(默认开): 把展开谱 A(k,E) 投影到"对称不变子空间" ——
@@ -626,7 +588,7 @@ def cmd_unfold(args: argparse.Namespace) -> int:
     full_ops = primitive_symmetry_ops(prim, _symprec(args))
     n_common = int(gm.ops.rotations.shape[0])
 
-    _print_convention_line(unfolded, tr.det, plane_wave=(wavecar is not None))
+    _print_convention_line(unfolded, tr.det)
     print("点群对称化    : " + ("已启用(按**原胞完整点群**("
                                f"{full_ops.rotations.shape[0]} 个操作)轨道平均 "
                                "A(k,E); --no-symmetrize 可关闭)" if symmetrize
@@ -658,17 +620,25 @@ def cmd_unfold(args: argparse.Namespace) -> int:
           "的有效带数一致), 按带序号平均会把不同的带混在一起;"
           "谱函数派生的输出(FS.cube / A(k,E).npz)是完全对称的)")
     e_grid = make_e_grid(e_f, _NPZ_HALF_WIDTH, _NPZ_N_POINTS)
-    # 逐轨道权重只有 PROCAR 路线才有(平面波路线不读 PROCAR)
+    provenance = {
+        "route": "plane_wave",
+        "run_dir": os.path.abspath(run_dir),
+        "k_grid": f"{gm.spec.p[0]}x{gm.spec.p[1]}x{gm.spec.p[2]}",
+        "k_grid_type": gm.spec.grid_type,
+        "n_k": int(gm.n_k),
+        "symmetrized": bool(symmetrize),
+        "symprec": float(_symprec(args)),
+    }
+    # ENCUT 直接取自 WAVECAR 头记录(只读两个头记录, 不碰 10GB+ 的数据区)
+    hdr = read_wavecar_header(wavecar)
+    provenance["encut_ev"] = float(hdr.encut)
+    provenance["wavecar_nbands"] = int(hdr.nbands)
     _write_spectral_npz(npz_path, expanded, b_prim, e_f, vbm=vbm, cbm=cbm,
                         e_grid=e_grid, sigma=args.sigma,
                         symmetrize=gm if symmetrize else None,
                         ops=full_ops if symmetrize else None,
-                        orbital_labels=(procar.orbital_labels
-                                        if procar is not None else None))
+                        provenance=provenance)
     print(f"已写出        : {npz_path}")
-    if expanded.orbital_weights is not None and procar is not None:
-        print(f"  含逐轨道谱权重 band_orb (轨道: "
-              f"{', '.join(procar.orbital_labels)})")
     # BXSF 只支持 Gamma 网格(见 docs/formats.md §3): MP 网格下跳过它,
     # 但把原因说清楚 —— 其余输出(FS.cube / band.N / npz)对 MP 网格都成立
     try:
@@ -798,14 +768,14 @@ def cmd_band_unfold(args: argparse.Namespace) -> int:
             "请先跑阶段 1: `unfoldfs band --supercell ... --primcell ... "
             "--transmat ... --kpath KPATH.in --outdir <dir>`")
 
-    band_data = _read_eigenval_needed(run_dir, args.ef)
     wavecar = getattr(args, "wavecar", None)
     if wavecar is None:
-        procar = read_procar(os.path.join(run_dir, "PROCAR"))
-    else:
-        if not os.path.exists(wavecar):
-            raise ValueError(f"WAVECAR 不存在: {wavecar}")
-        procar = None
+        raise ValueError(
+            "阶段 2 需要 --wavecar WAVECAR: 展开权重来自 WAVECAR 的平面波系数"
+            "(INCAR 必须带 LWAVE = .TRUE.)")
+    if not os.path.exists(wavecar):
+        raise ValueError(f"WAVECAR 不存在: {wavecar}")
+    band_data = _read_eigenval_needed(run_dir, args.ef)
     dos_path = os.path.join(run_dir, "DOSCAR")
     need_dos = str(args.ef).strip().lower() in ("auto", "doscar", "dos")
     if os.path.exists(dos_path):
@@ -819,9 +789,6 @@ def cmd_band_unfold(args: argparse.Namespace) -> int:
     prim = read_poscar(primcell)
     sc = read_poscar(supercell)
     tr = resolve_transform(sc, prim, read_transmat(transmat))
-    # 原子副本表只有轨道投影路线用得到(平面波路线的权重不依赖原子对应)⇒
-    # 惰性构造: 否则畸变超胞(如 CDW 态)会在这里就报"副本匹配失败"。
-    copies = None if wavecar is not None else build_atom_copies(prim, sc, tr)
     b_prim = reciprocal(prim.lattice)
     b_super = reciprocal(sc.lattice)
 
@@ -850,24 +817,12 @@ def cmd_band_unfold(args: argparse.Namespace) -> int:
     # unfolded_band.dat 仍是原始路径点数)。index_map 把路径点映射回已计算的 k。
     k_unique, index_map = dedup_k_points(k_super)
 
-    # 相位约定择优用**原型口径**: k 列表的**前 min(4, n_k) 个点** × 前
-    # min(n_band, 40) 条带(见 unfold.CONVENTION_SAMPLE_N_K)。**与 `unfold`
-    # 完全同一条规则** —— 修复轮 7 / B4: `band` 曾经把路径点摊开再采样,
-    # 于是两个子命令在同一组超胞 k 上选出了不同的 (s1, s2)
-    # (实测 band=(-1,+1) vs unfold=(+1,-1))⇒ 结果不可复现。
-    if wavecar is not None:
-        # 平面波路线: 严格谱权重, 无相位约定, 无代表原子平均
-        unfolded = unfold_supercell_plane_waves(
-            band_data, wavecar, tr, tr.m_eff, prim.lattice,
-            prim.positions @ prim.lattice, b_prim, b_super, k_unique,
-            strict_dominance=args.strict_dominance,
-            min_dominance=_min_dominance(args))
-    else:
-        unfolded = unfold_supercell(
-            band_data, procar, tr, copies, tr.m_eff, prim.lattice,
-            prim.positions @ prim.lattice, b_prim, b_super, k_unique,
-            strict_dominance=args.strict_dominance,
-            min_dominance=_min_dominance(args))
+    # 平面波路线: 严格谱权重, 无相位约定, 无代表原子平均
+    unfolded = unfold_supercell_plane_waves(
+        band_data, wavecar, tr, tr.m_eff, prim.lattice,
+        prim.positions @ prim.lattice, b_prim, b_super, k_unique,
+        strict_dominance=args.strict_dominance,
+        min_dominance=_min_dominance(args))
     unfold_mode = getattr(args, "unfold_mode", "assign")
     energy, weight = assemble_band(unfolded, path.k_prim, index_map=index_map,
                                    mode=unfold_mode)
@@ -895,8 +850,7 @@ def cmd_band_unfold(args: argparse.Namespace) -> int:
     write_klabels(klabels_path, labels)
     write_band_dat(dat_path, dist, energy, weight)
 
-    _print_convention_line(unfolded, tr.det,
-                          plane_wave=(wavecar is not None))
+    _print_convention_line(unfolded, tr.det)
     print("点群对称化    : " + ("已启用(按点群轨道平均路径上对称相关点的权重; "
                                "--no-symmetrize 可关闭)" if symmetrize
                                else "已关闭(--no-symmetrize)"))
@@ -991,8 +945,10 @@ def cmd_fs(args: argparse.Namespace) -> int:
         raw = spectral_at_ef_from_bands(
             slice_.band_e, slice_.band_w, slice_.valid, slice_.e_grid,
             slice_.e_f, slice_.sigma)
-        d_raw_max, d_raw_mean = dispersion(raw, ops, b_prim)
-        d_sym_max, d_sym_mean = dispersion(slice_.a_ef, ops, b_prim)
+        d_raw_max, d_raw_mean = dispersion(raw, ops, b_prim,
+                                           fx=slice_.fx, fy=slice_.fy)
+        d_sym_max, d_sym_mean = dispersion(slice_.a_ef, ops, b_prim,
+                                           fx=slice_.fx, fy=slice_.fy)
         print(f"协变性 δ(R): 未对称化 max "
               f"{d_raw_max:.3e} | mean {d_raw_mean:.3e}")
         print(f"                  对称化后 max {d_sym_max:.3e} | "
@@ -1008,10 +964,11 @@ def cmd_fs(args: argparse.Namespace) -> int:
                         max_shift=args.max_shift,
                         min_weight_frac=args.min_weight_frac,
                         b2d=b2d, blur_cells=args.blur)
-    if args.symmetrize and not args.no_covariance:
+    if args.symmetrize:
         # 脊顶场本身也要轨道平均: 嵌套体系(如体相 1T-TaS2)在嵌套向量处
         # 两条带在 E_F 附近交换 → 主峰跳到另一条 → E* 偏离 E_F → 等值线在那里
         # 不存在 → **费米面的臂在\"腰"处整段消失**。
+        # ⚠ 与 --no-covariance **无关**: 后者只是跳过诊断输出, 不该改变费米面。
         ops_s = primitive_symmetry_ops(prim, symprec=args.symprec)
         crest = symmetrize_field(crest, slice_.fx, slice_.fy, ops_s)
     if args.mode == "spectral":
@@ -1024,15 +981,45 @@ def cmd_fs(args: argparse.Namespace) -> int:
     else:
         curves = crest_curves(crest - slice_.e_f, slice_.fx, slice_.fy, b2d,
                               b_prim[0][:2], b_prim[1][:2])
-        n_ok = int(np.isfinite(crest).sum())
+        finite = np.isfinite(crest)
+        n_ok = int(finite.sum())
         print(f"脊顶场: {n_ok} / {crest.size} 个 k 通过"
               f"三道闸门")
+        print(f"主峰能量 E*: 闸门内 {n_ok} 点, |E*-E_F| 最大 "
+              f"{np.max(np.abs(crest[finite] - slice_.e_f)):.4f} eV "
+              f"(闸门上限 {args.max_shift:g} eV)")
 
     if not curves:
         print("错误: 没有取到任何费米面"
               "曲线 —— 检查 E_F、展宽与网格。",
               file=sys.stderr)
         return 1
+    # 论文里的"过 E_F 的带相对 E_F 的偏移"：在**提取出的曲线**上逐顶点找
+    # 能量最接近 E_F 的有效带（脊顶上它 ~ 网格残差, 等值面(两壁)上它 ~ 0.07 eV）。
+    b_inv = np.linalg.inv(b2d)
+    fx_arr = np.asarray(slice_.fx, dtype=float)
+    fy_arr = np.asarray(slice_.fy, dtype=float)
+    dfx = float(fx_arr[1] - fx_arr[0]) if slice_.n1 > 1 else 1.0
+    dfy = float(fy_arr[1] - fy_arr[0]) if slice_.n2 > 1 else 1.0
+    band_e_all = np.asarray(slice_.band_e, dtype=float)
+    valid_all = np.asarray(slice_.valid, dtype=bool)
+    offs: List[np.ndarray] = []
+    for c in curves:
+        kf = (np.asarray(c, dtype=float) @ b_inv) % 1.0
+        ii = np.rint((kf[:, 0] - fx_arr[0]) / dfx).astype(int) % slice_.n1
+        jj = np.rint((kf[:, 1] - fy_arr[0]) / dfy).astype(int) % slice_.n2
+        be = band_e_all[:, ii, jj]
+        va = valid_all[:, ii, jj]
+        e_eff = np.where(va & np.isfinite(be), be, np.inf)
+        kk = np.argmin(np.abs(e_eff - slice_.e_f), axis=0)
+        eb = e_eff[kk, np.arange(kf.shape[0])]
+        offs.append(eb[np.isfinite(eb)])
+    if offs:
+        off_band = np.abs(np.concatenate(offs) - slice_.e_f)
+        label = "脊顶" if args.mode == "crest" else "等值面(两壁)"
+        print(f"{label}处过 E_F 的带 |E_b-E_F|: 中位 "
+              f"{np.median(off_band):.4f} eV | 90 分位 "
+              f"{np.percentile(off_band, 90):.4f} eV")
     total = sum(len(c) for c in curves)
     print(f"费米面曲线: {len(curves)} 段, 共 {total} "
           f"个顶点")
@@ -1049,7 +1036,10 @@ def cmd_fs(args: argparse.Namespace) -> int:
                         if args.mode == "spectral" else
                         crest_curves(other_crest - other.e_f, other.fx, other.fy,
                                      b2d, b_prim[0][:2], b_prim[1][:2]))
-        mesh = float(np.linalg.norm(b2d[0])) / slice_.n1
+        # 一个网格间距: 取两个方向的较大者(六方网格两向相同; 各向异性网格
+        # 不能用 b1 的步长代表另一个方向)。
+        mesh = max(float(np.linalg.norm(b2d[0])) / slice_.n1,
+                   float(np.linalg.norm(b2d[1])) / slice_.n2)
         # 直算的 δ(R) 是**网格离散的地板**——对称相关的点不一定是网格点，所以重现的 A 并不完全对称；
         # 把它报出来, 才能区分"结构性的不对称"与"投影引入的不对称"。
         if not args.no_covariance:
@@ -1057,11 +1047,13 @@ def cmd_fs(args: argparse.Namespace) -> int:
             d_ref_raw = spectral_at_ef_from_bands(
                 other.band_e, other.band_w, other.valid, other.e_grid,
                 other.e_f, other.sigma)
-            d_ref_max, _ = dispersion(d_ref_raw, ops, b_prim)
+            d_ref_max, _ = dispersion(d_ref_raw, ops, b_prim,
+                                      fx=other.fx, fy=other.fy)
             d_cur_raw = spectral_at_ef_from_bands(
                 slice_.band_e, slice_.band_w, slice_.valid, slice_.e_grid,
                 slice_.e_f, slice_.sigma)
-            d_cur_max, _ = dispersion(d_cur_raw, ops, b_prim)
+            d_cur_max, _ = dispersion(d_cur_raw, ops, b_prim,
+                                      fx=slice_.fx, fy=slice_.fy)
             print(f"  δ(R) 地板(原胞直算) {d_ref_max:.3e} | "
                   f"展开 {d_cur_max:.3e} | 超出部分 "
                   f"{d_cur_max - d_ref_max:.3e}")
@@ -1091,22 +1083,6 @@ def cmd_fs(args: argparse.Namespace) -> int:
             extra["fermi_vectors"] = vel["vectors"]
         else:
             print("费米速度: 没有找到过 E_F 的交点")
-    if args.orbitals:
-        orb = orbital_fraction_at_peak(slice_.orbital_weights, slice_.band_e,
-                                       slice_.valid, crest)
-        if orb is None:
-            print("轨道成分: npz 里没有 band_orb "
-                  "(用 unfold --orbitals 重算)", file=sys.stderr)
-        else:
-            labels = slice_.orbital_labels
-            flat = orb.reshape(-1, orb.shape[-1])
-            tot = np.nansum(flat, axis=0)
-            order = np.argsort(tot)[::-1]
-            print("轨道成分 (全局均值, 前三): " +
-                  ", ".join(f"{labels[i]} {tot[i] / max(tot.sum(), 1e-30) * 100:.1f}%"
-                            for i in order[:3]))
-            extra["orbital_fraction"] = orb
-
     if args.out:
         np.savez_compressed(
             args.out,
@@ -1167,7 +1143,7 @@ def _add_gen_args(p: argparse.ArgumentParser) -> None:
 
 def _add_unfold_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--dir", required=True,
-                   help="VASP 计算目录(含 EIGENVAL/PROCAR/grid_map.npz; "
+                   help="VASP 计算目录(含 EIGENVAL/grid_map.npz; "
                         "DOSCAR 仅 --ef auto|doscar 需要)")
     p.add_argument("--supercell", default=None,
                    help="超胞 POSCAR(默认 <dir>/POSCAR)")
@@ -1189,15 +1165,10 @@ def _add_unfold_args(p: argparse.ArgumentParser) -> None:
                    help="单 G 主导度的下限(默认 0.5)。对**破坏平移对称**的态"
                         "(CDW、缺陷超胞)要放宽 —— 那里的主导度低是态的性质, "
                         "不是展开的数值失败")
-    p.add_argument("--orbitals", action="store_true",
-                   help="同时算**逐轨道**谱权重, 写进 A(k,E).npz 的 band_orb "
-                        "(轨道成分; ⚠ 各轨道权重之和 ≠ 总权重, 占比要自己按 "
-                        "band_orb/Σ_orb band_orb 归一化)")
-    p.add_argument("--wavecar", default=None,
-                   help="改走**平面波路线**: 从 WAVECAR 的平面波系数算严格谱权重 "
-                        "w(k')=|⟨k'|Ψ_K⟩|²(Popescu--Zunger 构造)。"
-                        "默认走 PROCAR 的轨道投影路线。指定本选项时 PROCAR 只在"
-                        "需要轨道分辨时才读")
+    p.add_argument("--wavecar", required=True,
+                   help="WAVECAR 路径(平面波路线的唯一权重来源): 从平面波系数"
+                        "算严格谱权重 w(k')=|⟨k'|Ψ_K⟩|²(Popescu--Zunger 构造)。"
+                        "INCAR 需要 LWAVE = .TRUE.")
     p.add_argument("--e-ref", choices=("abs", "ef"), default="abs",
                    help="PNG 的 y 轴参考: abs = 绝对能量(默认); "
                         "ef = E - E_F(E_F 落在 0, 与论文里的画法一致)")
@@ -1205,7 +1176,7 @@ def _add_unfold_args(p: argparse.ArgumentParser) -> None:
                    default="assign",
                    help="能带图的展开方式: assign = 每个路径点只画**归属到该 k'** 的带"
                         "(干净, 但没有折叠副本); full = 画**全部**超胞带, 颜色 = 该带在"
-                        "k' 通道的权重(经典 Bloch-character 展开能带图: 有低权重色散的弥散背景)")
+                        "k' 通道的权重(经典展开能带图: 有低权重色散的弥散背景)")
     p.add_argument("--symprec", type=float, default=1e-5,
                    help="对称性判定的容差(Angstrom; spglib 的 symprec)。"
                         "结构坐标有 1e-5 级噪声时 1e-5 会漏掉大部分操作"
@@ -1228,7 +1199,7 @@ def _add_band_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--kpath", default=None,
                    help="vaspkit 格式的 KPATH.in(阶段 1: 读路径, 写 KPOINTS)")
     p.add_argument("--dir", default=None,
-                   help="VASP 计算目录(阶段 2: 读 EIGENVAL/PROCAR/KPATH.in)")
+                   help="VASP 计算目录(阶段 2: 读 EIGENVAL/WAVECAR/KPATH.in)")
     p.add_argument("--outdir", default=None,
                    help="输出目录(阶段 1 默认 run, 阶段 2 默认 bandfs)")
     p.add_argument("--nbands", type=int, default=None,
@@ -1259,9 +1230,10 @@ def _add_band_args(p: argparse.ArgumentParser) -> None:
                         "(CDW、缺陷超胞)要放宽 —— 那里的主导度低是态的性质, "
                         "不是展开的数值失败")
     p.add_argument("--wavecar", default=None,
-                   help="改走**平面波路线**: 从 WAVECAR 的平面波系数算严格谱权重 "
-                        "w(k')=Σ_g |C(g+k'-K)|²(Popescu--Zunger 构造)。"
-                        "默认走 PROCAR 的轨道投影路线。")
+                   help="WAVECAR 路径(平面波路线的唯一权重来源): 从平面波系数"
+                        "算严格谱权重 w(k')=Σ_g |C(g+k'-K)|²(Popescu--Zunger "
+                        "构造)。INCAR 需要 LWAVE = .TRUE."
+                        "(阶段 2 必给; 阶段 1 不需要)")
     p.add_argument("--e-ref", choices=("abs", "ef"), default="abs",
                    help="PNG 的 y 轴参考: abs = 绝对能量(默认); "
                         "ef = E - E_F(E_F 落在 0, 与论文里的画法一致)")
@@ -1269,7 +1241,7 @@ def _add_band_args(p: argparse.ArgumentParser) -> None:
                    default="assign",
                    help="能带图的展开方式: assign = 每个路径点只画**归属到该 k'** 的带"
                         "(干净, 但没有折叠副本); full = 画**全部**超胞带, 颜色 = 该带在"
-                        "k' 通道的权重(经典 Bloch-character 展开能带图: 有低权重色散的弥散背景)")
+                        "k' 通道的权重(经典展开能带图: 有低权重色散的弥散背景)")
     p.add_argument("--symprec", type=float, default=1e-5,
                    help="对称性判定的容差(Angstrom; spglib 的 symprec)。"
                         "结构坐标有 1e-5 级噪声时 1e-5 会漏掉大部分操作"
@@ -1317,13 +1289,11 @@ def build_parser() -> argparse.ArgumentParser:
             "KLABELS + unfolded_band.dat/.png\n"
             "输出四个 vaspkit 格式的文件, 用户组现有的 MATLAB 脚本"
             "(unfold_band_plot_mirror.m)可以直接画。\n"
-            "⚠ WEIGHT.grd 里的权重是 **Bloch-character 投影法的 G 分辨权重**"
-            "(路径点上取原胞 k 等于该路径点的那个候选的投影权重),\n"
-            "   **不是** vaspkit 282 用 WAVECAR 平面波展开得到的原胞带 |c(k)|² —— "
-            "两者都叫权重但含义不同。\n"
-            "⚠ 展开谱权重在晶体点群下**天然不协变**(带能量不受影响) => "
-            "默认对路径上对称相关的点做轨道平均(--no-symmetrize 可关); "
-            "能带曲线可信、能带形状仍不可信。"))
+            "⚠ WEIGHT.grd 里的权重是**平面波严格谱权重**(Popescu--Zunger 构造:"
+            "路径点上归属到该 k' 通道的 Σ_g |C(g+k'-K)|²),\n"
+            "   与 vaspkit 282 的原胞带 |c(k)|² 不是同一个量。\n"
+            "⚠ 展开谱权重在晶体点群下**不完全协变**(带能量不受影响) => "
+            "默认对路径上对称相关的点做轨道平均(--no-symmetrize 可关)。"))
     _add_band_args(p_band)
     p_band.set_defaults(func=cmd_band)
 
@@ -1368,8 +1338,6 @@ def build_parser() -> argparse.ArgumentParser:
                       help="原胞直算的 A(k,E).npz; 给出则做验证协议")
     p_fs.add_argument("--velocity", action="store_true",
                       help="算费米速度(沿 Γ 射线, 用脊顶场)")
-    p_fs.add_argument("--orbitals", action="store_true",
-                      help="报费米面上的轨道成分(需要 npz 里有 band_orb)")
     p_fs.add_argument("--blur", type=float, default=1.0,
                       help="脊顶场的笛卡尔模糊宽度(网格格数); 0 = 不模糊。"
                            "⚠ 必须 >0, 否则主峰换带处的跳变会拉出横穿 BZ "

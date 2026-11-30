@@ -80,14 +80,6 @@ def preserves_supercell_lattice(ops, M: np.ndarray) -> np.ndarray:
     return np.array(flags)
 
 
-def point_group(st) -> str:
-    import spglib
-    cell = (np.asarray(st.lattice), np.asarray(st.positions),
-            np.array([Z[x] for x in st.species]))
-    d = spglib.get_symmetry_dataset(cell, symprec=1e-3)
-    return "%s (%d 操作)" % (d.international, len(d.rotations))
-
-
 def space_group(st) -> tuple:
     """(国际符号, 操作数)。点群包含关系由符号直接读出 (P-3 ⊂ P-3m1)。"""
     import spglib

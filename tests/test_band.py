@@ -22,7 +22,7 @@ import re
 import numpy as np
 import pytest
 
-from unfoldfs import band, cli, unfold
+from unfoldfs import band, cli
 from unfoldfs.geometry import periodic_distance
 
 # ------------------------------------------------------------------ 样例
@@ -734,10 +734,8 @@ _M = np.diag([3, 1, 1])
 _PRIM_FRAC = np.array([[0.0, 0.0, 0.0], [0.5, 0.5, 0.5]])
 _BAND_ENERGIES = (-10.0, -6.0, -2.0, 1.0, 3.0, 5.0)
 _DOS_EF = -3.0
-_U = np.array([0.1027125684732821 - 0.21014635803702303j,
-                0.23240310131893024 - 0.7116491117596169j,
-                0.5501292501189036 + 1.001533391119041j])
-_THETA = (0.0, np.pi / 4, np.pi / 2, 3 * np.pi / 4, np.pi, 5 * np.pi / 4)
+# 合成 WAVECAR 的截断能(eV): 取小值让平面波数只有几百, 写文件要快
+_WENCUT = 60.0
 
 # 路径: 原胞 k 从 0 到 0.75 沿 a 方向, 8 个采样点。
 # **点数刻意与带数不同**(8 != 展开后的带数)—— 否则 (n_band, n_k) 矩阵是方的,
@@ -803,44 +801,25 @@ def _write_band_system(directory, k_super):
         for i in range(301):
             fh.write("  %14.6f 0.0000E+00 0.0000E+00\n"
                      % (-10.0 + i * 20.0 / 300.0))
-    coeffs = np.zeros((n_band, 6, 1), dtype=complex)
-    for b, theta in enumerate(_THETA[:n_band]):
-        at = np.array([1.0 + 0j, np.exp(1j * theta)])
-        for i in range(2):
-            for j in range(3):
-                coeffs[b, i * 3 + j, 0] = at[i] * _U[j]
-    with open(os.path.join(directory, "PROCAR"), "w", encoding="utf-8") as fh:
-        fh.write("PROCAR lm decomposed + phase\n")
-        fh.write("# of k-points: %3d         # of bands:  %d"
-                 "         # of ions:    6\n" % (len(k_super), n_band))
-        fh.write("\n")
-        for ik, kfrac in enumerate(k_super):
-            fh.write(" k-point %5d :    %.8f %.8f %.8f"
-                     "     weight = 1.00000000\n"
-                     % (ik + 1, kfrac[0], kfrac[1], kfrac[2]))
-            for b in range(n_band):
-                fh.write("\n")
-                fh.write("band  %5d # energy  %14.8f # occ.  1.00000000\n"
-                         % (b + 1, _BAND_ENERGIES[b] - 0.1 * ik))
-                fh.write("\n")
-                fh.write("ion      s     tot\n")
-                tot = 0.0
-                for i in range(6):
-                    m2 = abs(coeffs[b, i, 0]) ** 2
-                    tot += m2
-                    fh.write("  %3d  %12.8f  %12.8f\n" % (i + 1, m2, m2))
-                fh.write("tot   %12.8f  %12.8f\n" % (tot, tot))
-                fh.write("ion      s\n")
-                for i in range(6):
-                    c = coeffs[b, i, 0]
-                    fh.write("  %3d %14.8f %14.8f %14.8f\n"
-                             % (i + 1, c.real, c.imag, abs(c) ** 2))
+    # 合成 WAVECAR: 晶胞 = 超胞晶格, k = 超胞分数坐标(与 EIGENVAL 逐点一致),
+    # 每条带的权重集中到单个候选等价类(候选 = b % det(M)) ⇒ 主导度 = 1
+    from tests.conftest import synthetic_wavecar_for_supercell
+    synthetic_wavecar_for_supercell(
+        os.path.join(directory, "WAVECAR"),
+        _M.astype(float) @ _A_PRIM, _WENCUT,
+        np.asarray(k_super, dtype=float), _M.astype(float),
+        np.arange(n_band) % 3, np.random.default_rng(20261129))
 
 
 def _super_k_of_path():
     """路径原胞 k -> 超胞 k(mod 1)。"""
     k_prim = np.array(_PATH_K)
     return np.mod(k_prim @ _M.T, 1.0)
+
+
+def _wavecar_of(run):
+    """目录里的合成 WAVECAR(阶段 2 的权重来源)。"""
+    return os.path.join(str(run), "WAVECAR")
 
 
 # 两段路径(第 1 段的终点 M = 第 2 段的起点)—— 修复轮 7 的 B1 夹具:
@@ -904,7 +883,11 @@ def test_band_prepare_writes_kpoints_incar_and_klabels(tmp_path):
         tag, _, value = s.partition("=")
         tags[tag.strip().upper()] = value.strip()
     assert tags["ISYM"] == "0"
-    assert tags["LORBIT"] == "12"
+    # 硬要求只剩 ISYM=0 与 LWAVE=.TRUE.(平面波路线读 WAVECAR 的平面波系数);
+    # LORBIT 已随轨道投影路线一起移除
+    assert tags["LWAVE"] == ".TRUE."
+    assert "LORBIT" not in tags
+    assert "LORBIT" not in incar
     # KPOINTS 的 k 点必须就是路径点的超胞坐标
     lines = (run / "KPOINTS").read_text(encoding="utf-8").splitlines()
     n = int(lines[1].split()[0])
@@ -961,7 +944,7 @@ def test_band_keeps_the_path_points_but_computes_each_k_point_once(tmp_path,
                      "--outdir", str(run)]) == 0
     capsys.readouterr()
     out = tmp_path / "bandfs"
-    assert cli.main(["band", "--dir", str(run), "--outdir", str(out)]) == 0
+    assert cli.main(["band", "--dir", str(run), "--wavecar", _wavecar_of(run), "--outdir", str(out)]) == 0
     energy = np.loadtxt(str(out / "ENERGY.grd"))
     momentum = np.loadtxt(str(out / "MOMENTUM.grd"))
     weight = np.loadtxt(str(out / "WEIGHT.grd"))
@@ -989,7 +972,7 @@ def test_band_stage_two_maps_a_shared_endpoint_back_to_one_computed_k(tmp_path):
                      "--kpath", kpath,
                      "--outdir", str(run)]) == 0
     out = tmp_path / "bandfs"
-    assert cli.main(["band", "--dir", str(run), "--outdir", str(out)]) == 0
+    assert cli.main(["band", "--dir", str(run), "--wavecar", _wavecar_of(run), "--outdir", str(out)]) == 0
     energy = np.loadtxt(str(out / "ENERGY.grd"))
     weight = np.loadtxt(str(out / "WEIGHT.grd"))
     # 第 1 段的终点(下标 3)与第 2 段的起点(下标 4)是同一个路径点
@@ -1013,7 +996,7 @@ def test_band_stage_one_to_stage_two_round_trip(tmp_path):
                      "--kpath", kpath,
                      "--outdir", str(run)]) == 0
     out = tmp_path / "bandfs"
-    assert cli.main(["band", "--dir", str(run), "--outdir", str(out)]) == 0
+    assert cli.main(["band", "--dir", str(run), "--wavecar", _wavecar_of(run), "--outdir", str(out)]) == 0
     for name in ("ENERGY.grd", "MOMENTUM.grd", "WEIGHT.grd", "KLABELS",
                  "unfolded_band.dat"):
         assert (out / name).is_file(), name
@@ -1022,7 +1005,7 @@ def test_band_stage_one_to_stage_two_round_trip(tmp_path):
 def test_band_unfold_writes_the_four_vaspkit_files(band_run, tmp_path):
     run, _kpath = band_run
     out = tmp_path / "bandfs"
-    rc = cli.main(["band", "--dir", str(run), "--outdir", str(out)])
+    rc = cli.main(["band", "--dir", str(run), "--wavecar", _wavecar_of(run), "--outdir", str(out)])
     assert rc == 0
     for name in ("ENERGY.grd", "MOMENTUM.grd", "WEIGHT.grd", "KLABELS"):
         assert (out / name).is_file(), name
@@ -1050,7 +1033,7 @@ def test_band_unfold_output_is_self_consistent(band_run, tmp_path):
     """KLABELS 的距离必须落在 MOMENTUM.grd 的距离序列上(两张图对得上)。"""
     run, _kpath = band_run
     out = tmp_path / "bandfs"
-    assert cli.main(["band", "--dir", str(run), "--outdir", str(out)]) == 0
+    assert cli.main(["band", "--dir", str(run), "--wavecar", _wavecar_of(run), "--outdir", str(out)]) == 0
     momentum = np.loadtxt(str(out / "MOMENTUM.grd"))
     dist = momentum[0]
     for _lab, d in _matlab_klabels(str(out / "KLABELS")):
@@ -1064,7 +1047,7 @@ def test_band_unfold_writes_a_png(band_run, tmp_path):
     matplotlib.use("Agg")
     run, _kpath = band_run
     out = tmp_path / "bandfs"
-    assert cli.main(["band", "--dir", str(run), "--outdir", str(out)]) == 0
+    assert cli.main(["band", "--dir", str(run), "--wavecar", _wavecar_of(run), "--outdir", str(out)]) == 0
     png = out / "unfolded_band.png"
     assert png.is_file()
     assert png.stat().st_size > 1000
@@ -1080,7 +1063,7 @@ def test_band_without_matplotlib_gives_an_actionable_error(band_run, tmp_path,
             "画展开能带需要 matplotlib, 但当前环境没有装 —— "
             "请运行 `pip install 'unfoldfs[plot]'`")
     monkeypatch.setattr(band, "_require_matplotlib", _boom)
-    rc = cli.main(["band", "--dir", str(run), "--outdir", str(out)])
+    rc = cli.main(["band", "--dir", str(run), "--wavecar", _wavecar_of(run), "--outdir", str(out)])
     assert rc != 0
     err = capsys.readouterr().err
     assert "matplotlib" in err
@@ -1098,7 +1081,7 @@ def test_band_unfold_without_kpath_in_the_run_dir_fails_cleanly(band_run,
                                                                 tmp_path, capsys):
     run, _kpath = band_run
     os.remove(os.path.join(str(run), "KPATH.in"))
-    rc = cli.main(["band", "--dir", str(run), "--outdir", str(tmp_path / "b")])
+    rc = cli.main(["band", "--dir", str(run), "--wavecar", _wavecar_of(run), "--outdir", str(tmp_path / "b")])
     assert rc != 0
     err = capsys.readouterr().err
     assert "KPATH.in" in err
@@ -1123,8 +1106,9 @@ def test_band_symmetrization_is_a_no_op_for_a_path_without_related_points(
     out_sym = tmp_path / "bandfs_sym"
     out_raw = tmp_path / "bandfs_raw"
     assert cli.main(["band", "--dir", str(run),
+                     "--wavecar", _wavecar_of(run),
                      "--outdir", str(out_sym)]) == 0
-    assert cli.main(["band", "--dir", str(run), "--outdir", str(out_raw),
+    assert cli.main(["band", "--dir", str(run), "--wavecar", _wavecar_of(run), "--outdir", str(out_raw),
                      "--no-symmetrize"]) == 0
     w_sym = np.loadtxt(str(out_sym / "WEIGHT.grd"))
     w_raw = np.loadtxt(str(out_raw / "WEIGHT.grd"))
@@ -1133,80 +1117,49 @@ def test_band_symmetrization_is_a_no_op_for_a_path_without_related_points(
 
 def test_band_reports_the_symmetrization_state(band_run, tmp_path, capsys):
     run, _kpath = band_run
-    cli.main(["band", "--dir", str(run), "--outdir", str(tmp_path / "b1")])
+    cli.main(["band", "--dir", str(run), "--wavecar", _wavecar_of(run), "--outdir", str(tmp_path / "b1")])
     out = capsys.readouterr().out
     assert "点群对称化" in out
     assert "已启用" in out
-    cli.main(["band", "--dir", str(run), "--outdir", str(tmp_path / "b2"),
+    cli.main(["band", "--dir", str(run), "--wavecar", _wavecar_of(run), "--outdir", str(tmp_path / "b2"),
               "--no-symmetrize"])
     out = capsys.readouterr().out
     assert "已关闭" in out
 
 
-# ---------------- B4: 相位约定的采样口径与 `unfold` 一致 ----------------
+# ---------------- B4: 展开口径与 `unfold` 一致(平面波路线, 无相位约定) ----------------
 
-def test_band_samples_the_first_k_points_for_the_phase_convention(monkeypatch,
-                                                                    band_run,
-                                                                    tmp_path):
-    """相位约定择优必须用**原型口径**(k 列表的前 min(4, n_k) 个点)。
-
-    修复轮 7 / B4: `band` 曾经把路径点**摊开**再采样(旧 ``band.spread_order``),
-    于是两个子命令在同一组超胞 k 上选出了不同的 (s1, s2)(控制器实测:
-    band=(-1,+1) vs unfold=(+1,-1))⇒ 结果不可复现、两个子命令互相打架。
-    """
-    seen = []
-    real = unfold._evaluate_conventions
-
-    def _spy(samples, *args, **kwargs):
-        seen.append(np.array([np.asarray(s[0], dtype=float) for s in samples]))
-        return real(samples, *args, **kwargs)
-
-    monkeypatch.setattr(unfold, "_evaluate_conventions", _spy)
-    run, _kpath = band_run
-    assert cli.main(["band", "--dir", str(run),
-                     "--outdir", str(tmp_path / "b")]) == 0
-    assert len(seen) == 1
-    # 采样的是 k 列表的**前 4 个点**(路径顺序), 不是摊开后的 4 个
-    np.testing.assert_allclose(seen[0], _super_k_of_path()[:4], atol=1e-12)
-
-
-def _unfold_convention_for(run, k_super):
-    """`unfoldfs unfold` 的口径: 同一份 k 列表 -> (s1, s2)。
-
-    与 `cmd_band_unfold` 用**同一个** ``unfold_supercell`` 与**同一份** k 列表
-    —— 差别只在调用方(``unfold`` 传 grid_map 的 k_super, ``band`` 传路径的
-    k 列表)。⇒ 两者对**同一组**超胞 k 必然给出同一个 (s1, s2) ✓
-    """
-    from unfoldfs.geometry import read_poscar, read_transmat, reciprocal
-    from unfoldfs.geometry import resolve_transform
-    from unfoldfs.unfold import build_atom_copies
-    from unfoldfs.vaspio import read_eigenval, read_procar
-    prim = read_poscar(os.path.join(run, "PRIMCELL.vasp"))
-    sc = read_poscar(os.path.join(run, "POSCAR"))
-    tr = resolve_transform(sc, prim, read_transmat(os.path.join(run,
-                                                                "TRANSMAT.in")))
-    copies = build_atom_copies(prim, sc, tr)
-    res = unfold.unfold_supercell(
-        read_eigenval(os.path.join(run, "EIGENVAL")),
-        read_procar(os.path.join(run, "PROCAR")),
-        tr, copies, tr.m_eff, prim.lattice,
-        prim.positions @ prim.lattice, reciprocal(prim.lattice),
-        reciprocal(sc.lattice), k_super)
-    return (int(res.s1), int(res.s2))
-
-
-def test_band_and_unfold_select_the_same_convention_for_the_same_k_list(
+def test_band_reports_the_same_dominance_as_a_direct_plane_wave_unfold(
         band_run, tmp_path, capsys):
-    """**同一组**超胞 k ⇒ **同一个** (s1, s2)(控制器实测过它们曾经不一致)。"""
+    """`band` 与直接调 ``unfold_supercell_plane_waves``(**同一份** k 列表)
+    必须给出同一个单 G 主导度 —— 平面波路线没有相位约定可择优, 两个子命令
+    对同一组超胞 k 的展开结果应当完全一致。"""
+    from unfoldfs.geometry import (read_poscar, read_transmat, reciprocal,
+                                   resolve_transform)
+    from unfoldfs.unfold import unfold_supercell_plane_waves
+    from unfoldfs.vaspio import read_eigenval
     run, _kpath = band_run
     assert cli.main(["band", "--dir", str(run),
+                     "--wavecar", _wavecar_of(run),
                      "--outdir", str(tmp_path / "b")]) == 0
     out = capsys.readouterr().out
-    m = re.search(r"s1 = ([+-]?\d+), s2 = ([+-]?\d+)", out)
+    m = re.search(r"单 G 主导度 ([0-9.]+)", out)
     assert m is not None, out
-    band_conv = (int(m.group(1)), int(m.group(2)))
-    unfold_conv = _unfold_convention_for(str(run), _super_k_of_path())
-    assert band_conv == unfold_conv
+
+    prim = read_poscar(os.path.join(str(run), "PRIMCELL.vasp"))
+    sc = read_poscar(os.path.join(str(run), "POSCAR"))
+    tr = resolve_transform(sc, prim, read_transmat(os.path.join(str(run),
+                                                                "TRANSMAT.in")))
+    path = band.read_kpath(os.path.join(str(run), "KPATH.in"))
+    k_super = band.path_to_super_k(path.k_prim, tr.m_eff)
+    k_unique, _index = band.dedup_k_points(k_super)
+    res = unfold_supercell_plane_waves(
+        read_eigenval(os.path.join(str(run), "EIGENVAL")),
+        _wavecar_of(run), tr, tr.m_eff, prim.lattice,
+        prim.positions @ prim.lattice, reciprocal(prim.lattice),
+        reciprocal(sc.lattice), k_unique)
+    # CLI 打印的是 %.4f ⇒ 容差取打印精度
+    assert float(m.group(1)) == pytest.approx(res.dominance, abs=1e-4)
 
 
 # ------------------------------------------------------------------ 热图风格

@@ -23,7 +23,6 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.collections import LineCollection
 from matplotlib.patches import Polygon
-from scipy.spatial import cKDTree
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import prb_style as S
@@ -51,12 +50,29 @@ def fs(npz, prim, b, b2d, ops):
     return np.array(segs), wts
 
 
+def _distance_to_segments(points, segs):
+    """每个点到**所有折线段**的最小距离(点到线段, 不是点到顶点)。"""
+    from unfoldfs.fs import point_to_segment_distance
+    pts = np.asarray(points, dtype=float).reshape(-1, 2)
+    out = np.full(len(pts), np.inf)
+    for s in segs:
+        s = np.asarray(s, dtype=float).reshape(-1, 2)
+        if len(s) >= 2:
+            out = np.minimum(out, point_to_segment_distance(pts, s))
+    return out
+
+
 def curve_distance(curve_a, curve_b):
-    """双向的"曲线到曲线"距离(以网格间距为单位)。"""
-    va = curve_a.reshape(-1, 2)
-    vb = curve_b.reshape(-1, 2)
-    d_ab = cKDTree(vb).query(va)[0]
-    d_ba = cKDTree(va).query(vb)[0]
+    """双向的"曲线到曲线"距离(点到线段, 以网格间距为单位)。
+
+    ⚠ 顶点配对(cKDTree on vertices)**会高估**: 顶点只是采样点, 曲线在顶点
+      之间是连续的。论文里的中位/最大距离用的是点到线段口径
+      (见 fact_sheet §3), 这里必须同口径。
+    """
+    va = np.concatenate([np.asarray(c).reshape(-1, 2) for c in curve_a])
+    vb = np.concatenate([np.asarray(c).reshape(-1, 2) for c in curve_b])
+    d_ab = _distance_to_segments(va, curve_b)
+    d_ba = _distance_to_segments(vb, curve_a)
     return np.concatenate([d_ab, d_ba]), np.concatenate([va[:, 0], vb[:, 0]])
 
 

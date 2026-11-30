@@ -3,10 +3,9 @@
 fixture = 3x3x1 MoS2 超胞(27 原子)+ 原胞(3 原子), M = diag(3,3,1), det(M)=9。
 结构性测试用 6x6x1 网格(36 个满网格点 -> 4 个超胞 k, 每 k 9 个候选)。
 
-⚠️ fixture 的 PROCAR 只有 3 位小数精度(且只有 2 个 k 点), 这里只做**结构**
-断言, 不把它当物理基线; 物理基线用 master 上 100-k 网格的真实数据。
+展开结果一律**直接构造**(或走 conftest 的合成 WAVECAR + 平面波展开)——
+expand 只消费 UnfoldedResult 的字段, 不依赖权重是怎么来的。
 """
-import warnings
 from dataclasses import replace
 
 import numpy as np
@@ -21,11 +20,11 @@ from unfoldfs.geometry import (SymmetryOps, Transform, common_symmetry_ops,
                                read_transmat, reciprocal, resolve_transform)
 from unfoldfs.grid import (GridSpec, build_grid_map, filter_ops_by_grid,
                            filter_ops_by_grid_detailed, primitive_grid_points)
-from unfoldfs.unfold import (UnfoldedResult, build_atom_copies,
-                             candidate_g_for_k, unfold_supercell)
-from unfoldfs.vaspio import read_eigenval, read_procar
-from tests.conftest import (FIXTURE_EIGENVAL, FIXTURE_POSCAR,
-                            FIXTURE_PRIMCELL, FIXTURE_PROCAR, FIXTURE_TRANSMAT)
+from unfoldfs.unfold import (UnfoldedResult, candidate_g_for_k,
+                             unfold_supercell_plane_waves)
+from unfoldfs.vaspio import BandData
+from tests.conftest import (FIXTURE_POSCAR, FIXTURE_PRIMCELL, FIXTURE_TRANSMAT,
+                            synthetic_wavecar_for_supercell)
 
 SPEC = GridSpec(p=(6, 6, 1), grid_type="gamma", shift=(0.0, 0.0, 0.0))
 
@@ -174,6 +173,19 @@ def test_expand_k_cart_matches_the_uniform_primitive_grid():
     frac = exp.k_cart @ np.linalg.inv(gm.b_prim)
     d = np.abs(np.mod(frac - grid + 0.5, 1.0) - 0.5).sum(axis=1)
     assert d.max() < 1e-6
+
+
+def test_expand_works_on_an_mp_grid():
+    """MP 网格的候选也必须逐个落回 MP 网格点(原点偏半格, 不能按 Gamma 算)。"""
+    spec = GridSpec(p=(6, 6, 1), grid_type="mp", shift=(0.0, 0.0, 0.0))
+    gm, grid = _grid_map(spec)
+    res = _synthetic_unfolded(gm)
+    exp = expand_to_full_grid(res, gm)
+    assert exp.band_e.shape[0] == gm.spec.n_points
+    frac = exp.k_cart @ np.linalg.inv(gm.b_prim)
+    d = np.abs(np.mod(frac[:, None, :2] - grid[None, :, :2] + 0.5,
+                      1.0) - 0.5).max(axis=2)
+    assert d.min(axis=1).max() < 1e-9
 
 
 def test_expand_preserves_padding_slots():
@@ -422,30 +434,27 @@ def test_build_spectral_function_rejects_non_positive_sigma():
 
 # ------------------------------------------------------------------ 端到端
 
-def test_expand_on_the_real_unfold_pipeline():
-    """端到端(结构): fixture 的真实 PROCAR -> unfold_supercell -> 扩展到满网格。
+def test_expand_on_the_real_pw_unfold_pipeline(tmp_path):
+    """端到端(结构): 合成 WAVECAR -> unfold_supercell_plane_waves -> 扩展到满网格。
 
-    fixture 只有 2 个 k 点, 这里把 Γ 点的系数搬到网格的 4 个超胞 k 上,
-    只验证**结构**(映射唯一性、权重守恒、谱函数有限), 不当物理基线。
+    k 列表取自 grid_map(6x6x1 网格折成的 4 个超胞 k), 带能量用合成数据;
+    每条带集中到一个候选等价类上 ⇒ 单 G 主导度 = 1。只验证**结构**
+    (映射唯一性、权重守恒、谱函数有限), 不当物理基线。
     """
     prim, sc, tr = _fixture_geometry()
     gm, grid = _grid_map()
-    band = read_eigenval(str(FIXTURE_EIGENVAL))
-    procar = read_procar(str(FIXTURE_PROCAR))
-    copies = build_atom_copies(prim, sc, tr)
-
-    n_k = gm.n_k
-    band2 = replace(band, kpoints=gm.k_super.copy(),
-                     energies=np.repeat(band.energies[:1], n_k, axis=0))
-    procar2 = replace(procar, kpoints=gm.k_super.copy(),
-                      coeffs=np.repeat(procar.coeffs[:1], n_k, axis=0),
-                      weights=np.repeat(procar.weights[:1], n_k, axis=0))
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", UserWarning)
-        res = unfold_supercell(band2, procar2, tr, copies, tr.m_eff,
-                                prim.lattice, prim.positions @ prim.lattice,
-                                reciprocal(prim.lattice),
-                                reciprocal(sc.lattice), gm.k_super)
+    n_k, n_band = gm.n_k, 12
+    band = BandData(kpoints=gm.k_super.copy(),
+                    energies=np.tile(np.arange(n_band, dtype=float), (n_k, 1)),
+                    occupations=np.zeros((n_k, n_band)), efermi=float("nan"))
+    wavecar = str(tmp_path / "WAVECAR")
+    synthetic_wavecar_for_supercell(wavecar, sc.lattice, 30.0, gm.k_super,
+                                    tr.m_eff, np.arange(n_band) % int(tr.det),
+                                    np.random.default_rng(20261129))
+    res = unfold_supercell_plane_waves(
+        band, wavecar, tr, tr.m_eff, prim.lattice,
+        prim.positions @ prim.lattice, reciprocal(prim.lattice),
+        reciprocal(sc.lattice), gm.k_super)
 
     exp = expand_to_full_grid(res, gm)
     assert exp.band_e.shape == (gm.spec.n_points, res.energies.shape[2])
@@ -492,24 +501,13 @@ def _deviation_under_ops(ops, grid, a):
 
 
 def _fixture_pipeline_spectrum():
-    """fixture 的真实 PROCAR -> unfold -> 扩展 -> A(k,E)(与端到端测试同口径)。"""
-    prim, sc, tr = _fixture_geometry()
+    """合成展开结果 -> 扩展 -> A(k,E)(与端到端测试同口径)。
+
+    各候选的权重刻意**互不相同** ⇒ 原始谱在点群下不协变(对称化的回归锁
+    需要一个"确实破缺"的输入)。
+    """
     gm, grid = _grid_map()
-    band = read_eigenval(str(FIXTURE_EIGENVAL))
-    procar = read_procar(str(FIXTURE_PROCAR))
-    copies = build_atom_copies(prim, sc, tr)
-    n_k = gm.n_k
-    band2 = replace(band, kpoints=gm.k_super.copy(),
-                     energies=np.repeat(band.energies[:1], n_k, axis=0))
-    procar2 = replace(procar, kpoints=gm.k_super.copy(),
-                      coeffs=np.repeat(procar.coeffs[:1], n_k, axis=0),
-                      weights=np.repeat(procar.weights[:1], n_k, axis=0))
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", UserWarning)
-        res = unfold_supercell(band2, procar2, tr, copies, tr.m_eff,
-                                prim.lattice, prim.positions @ prim.lattice,
-                                reciprocal(prim.lattice),
-                                reciprocal(sc.lattice), gm.k_super)
+    res = _synthetic_unfolded(gm)
     exp = expand_to_full_grid(res, gm)
     a = build_spectral_function(exp, np.linspace(-20.0, 10.0, 61), 0.2)
     return gm, grid, a

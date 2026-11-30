@@ -6,7 +6,7 @@
 (b) k 平面上: A(k,E_F) 的 0.5 A_max 等值线 = 两壁(红)。
 (c) 真费米面: E_b(k) = E_F 的轨迹(蓝) —— 一条曲线, 在两壁中间。
 
-数据: 1H-NbSe2 原胞 A(k,E).npz (48x48)。
+数据: 1H-NbSe2 原胞 A(k,E).npz (96x96, ENCUT=500)。
 """
 from __future__ import annotations
 
@@ -127,8 +127,10 @@ def build(npz, poscar, out, png=None, ewin=0.48, height=2.6, lang="en"):
     kcart = np.column_stack([ks / n1, np.full(len(ks), fy[j0])]) @ b2d
     dist = np.linalg.norm(kcart - kcart[0], axis=1)
     V = line_A[:, i_lo:i_hi + 1]
+    # rasterized: 否则 PDF 里是上万个矢量矩形，暗背景上会渲染出网格状的接缝
     im = ax.pcolormesh(dist, ew[i_lo:i_hi + 1] - e_f, V.T, cmap="magma",
-                       shading="auto", vmin=0.0, vmax=float(np.nanmax(V)))
+                       shading="auto", vmin=0.0, vmax=float(np.nanmax(V)),
+                       rasterized=True)
     ax.axhline(0.0, color="w", ls="--", lw=0.9)
     for bb in range(be.shape[0]):
         ok = np.isfinite(line_E[bb]) & (np.abs(line_E[bb] - e_f) < ewin)

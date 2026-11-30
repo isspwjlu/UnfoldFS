@@ -3,7 +3,7 @@
 回答的问题: 从**展宽谱函数**取费米面时, 社区惯用的 A(k,E_F) 等值面给出的是
 高斯脊的**两壁**; 这在物理上意味着什么?
 
-本脚本给出三个量(都在**真实数据**上算, 见 paper/fact_sheet.md §2.13):
+本脚本给出三个量(都在**真实数据**上算, 见 paper_orbital_old/fact_sheet.md §2.13):
 
   1. **能量偏移**: 在两壁处, 过 E_F 的那条带离 E_F 有多远(中位/90 分位);
      在脊顶处同样量(只剩网格离散残差)。理论: 局部线性带下 ≈ σ√(2ln2)。
@@ -32,10 +32,8 @@ from unfoldfs.fs import (closed_loops, crest_curves, crest_field,
                          load_spectral_npz, loop_area, spectral_curves,
                          velocity_to_si)
 
-HBAR = 6.582119569e-16      # eV*s
 # 脊顶场的笛卡尔模糊宽度(单位网格格数)—— 与出图脚本的 --blur 1.0 同口径
 BLUR_CELLS = 1.0
-M_PER_ANG = 1.0e-10         # 1 Å = 1e-10 m
 
 
 def reciprocal_from_npz(sl) -> np.ndarray:
@@ -59,8 +57,11 @@ def band_at(sl, i: int, j: int, e_ref: float) -> tuple[float, int]:
 
 
 def slope_at(sl, i: int, j: int, e_ref: float, steps) -> tuple[float, float]:
-    """过 E_F 的那条带在 (i,j) 的局域斜率 (dE/dk_1, dE/dk_2), 单位 eV·Å。
+    """过 E_F 的那条带在 (i,j) 沿 **b₁、b₂ 方向**的斜率, 单位 eV·Å。
 
+    ``steps[i] = |b_i|/n_i`` 是沿 b_i 的物理步长 ⇒ 返回的是
+    ``g·b̂_i``(方向导数), **不是**直角分量。要得到 |∇_k E| 必须先
+    换成分数坐标梯度再做 B⁻ᵀ(见 :func:`velocity_from_slopes`)。
     沿每个方向中心差分; 邻居处按**能量连续性**跟带(避免在能级交叉处跟错带)。
     """
     e0, _ = band_at(sl, i, j, e_ref)
@@ -79,6 +80,22 @@ def slope_at(sl, i: int, j: int, e_ref: float, steps) -> tuple[float, float]:
         else:
             out.append((ep - em) / (2.0 * steps[axis]))
     return out[0], out[1]
+
+
+def velocity_from_slopes(d1: float, d2: float, b2d: np.ndarray) -> float:
+    """把沿 b₁、b₂ 的方向导数换成 |v_F| (m/s)。
+
+    ``slope_at`` 给 d_i = g·b̂_i。分数坐标梯度是
+    ``grad_frac = (d₁|b₁|, d₂|b₂|)``; 再交给 :func:`velocity_to_si`
+    做 ``grad_cart = grad_frac B⁻ᵀ``。**不能**直接取 hypot(d₁,d₂):
+    b₁、b₂ 不正交(六方时夹角 120°), 直接取模会破坏六重对称, 把图案压成
+    二重(实测正是这个问题)。
+    """
+    if not (np.isfinite(d1) and np.isfinite(d2)):
+        return float("nan")
+    grad_frac = np.array([[d1 * np.linalg.norm(b2d[0]),
+                           d2 * np.linalg.norm(b2d[1])]])
+    return float(velocity_to_si(grad_frac, b2d)[0])
 
 
 def shoelace_area(curves) -> float:
@@ -116,8 +133,7 @@ def analyse(npz_path: str, prim_path: str, label: str) -> dict:
                 i = int(np.argmin(np.abs(sl.fx - kf[0])))
                 j = int(np.argmin(np.abs(sl.fy - kf[1])))
                 d1, d2 = slope_at(sl, i, j, e_f, steps)
-                v = (np.hypot(d1, d2) / HBAR * M_PER_ANG
-                     if np.isfinite(d1) and np.isfinite(d2) else np.nan)
+                v = velocity_from_slopes(d1, d2, b2d)
                 e_b, _ = band_at(sl, i, j, e_f)
                 vb.append(v)
                 de.append(abs(e_b - e_f))
@@ -215,8 +231,7 @@ def curve_samples(npz_path: str, prim_path: str = ""):
                 i = int(np.argmin(np.abs(sl.fx - kf[0])))
                 j = int(np.argmin(np.abs(sl.fy - kf[1])))
                 d1, d2 = slope_at(sl, i, j, e_f, steps)
-                v = (np.hypot(d1, d2) / HBAR * M_PER_ANG
-                     if np.isfinite(d1) and np.isfinite(d2) else np.nan)
+                v = velocity_from_slopes(d1, d2, b2d)
                 e_b, _ = band_at(sl, i, j, e_f)
                 vb.append(v)
                 de.append(abs(e_b - e_f))

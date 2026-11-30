@@ -343,8 +343,11 @@ def peak_energy_field(a, e_grid, e_f, sigma, win=0.20, nearest=False):
         # 窗口内的下标 -> 全能量网格的下标
         sel_idx = np.nonzero(sel)[0]
         jfull = sel_idx[j][..., None]
+        # 两侧都夹住: 峰落在能量网格端点时右邻等于自己 ⇒ 不算局域极大;
+        # 不夹上界会越界(IndexError)。
+        last = a.shape[-1] - 1
         left = np.take_along_axis(a, np.clip(jfull - 1, 0, None), axis=-1)[..., 0]
-        right = np.take_along_axis(a, np.clip(jfull + 1, 0, None), axis=-1)[..., 0]
+        right = np.take_along_axis(a, np.clip(jfull + 1, 0, last), axis=-1)[..., 0]
         peak = np.take_along_axis(a, jfull, axis=-1)[..., 0]
         is_peak = (peak > left) & (peak > right) & (peak > 0.0)
     dist = np.abs(ew[None, None, :] - e0[..., None])

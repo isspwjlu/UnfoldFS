@@ -213,9 +213,10 @@ def select_fermi_energy(dos_ef: float, band: BandData, mode: str = "auto",
     占据数挡住。``auto`` 模式若 EIGENVAL 里没有占据态(VBM 不可得), 退化到
     DOSCAR 的 E_F 并给出明确 warning(不静默)。
 
-    ⚠ **但反折叠本身始终需要 EIGENVAL 的带能量**(PROCAR 里没有能量) ⇒
-    ``unfold`` 命令整体仍然要求 EIGENVAL 存在; 缺文件时 CLI 给出按模式区分的
-    可操作报错(见 ``cli._read_eigenval_needed``), 而不是裸的 OSError。
+    ⚠ **反折叠本身始终需要 EIGENVAL 的带能量**(WAVECAR 头里的特征值不作
+    能量轴的依据) ⇒ ``unfold`` 命令整体仍然要求 EIGENVAL 存在; 缺文件时
+    CLI 给出按模式区分的可操作报错(见 ``cli._read_eigenval_needed``), 而不是
+    裸的 OSError。
     """
     if isinstance(mode, str):
         key = mode.strip().lower()
@@ -619,12 +620,16 @@ def read_fermisurfer_band(path: str) -> Dict:
 
 def write_spectral_npz(path: str, expanded: ExpandedData, b_prim: np.ndarray,
                        e_f: float, *, vbm: float, cbm: float, e_grid: np.ndarray,
-                       sigma: float, orbital_labels: Optional[Sequence[str]] = None
+                       sigma: float,
+                       provenance: Optional[Dict[str, object]] = None
                        ) -> None:
     """写完整谱函数 + 元信息(自用/二次分析)。
 
     存: A(k,E) 体数据、E 网格、k 坐标(笛卡尔 + 分数)、逐带能量/权重/有效位
     掩码, 以及 E_F / VBM / CBM / sigma / 单位说明。
+
+    ``provenance``: 可选的来源元数据字典(ENCUT、k 网格、算例目录、路线等),
+    逐项原样存进 npz —— npz 由此自描述, 二次分析不必再回查算例目录。
 
     分数坐标 ``k_frac`` 由 ``b_prim`` 反推(k_cart · b_prim⁻¹)—— 二次分析不必
     再去找倒格矢, 也不必自己算周期距离。
@@ -635,13 +640,9 @@ def write_spectral_npz(path: str, expanded: ExpandedData, b_prim: np.ndarray,
     k_cart = np.asarray(expanded.k_cart, dtype=float)
     k_frac = k_cart @ np.linalg.inv(np.asarray(b_prim, dtype=float))
     extra = {}
-    if expanded.orbital_weights is not None:
-        n_orb = int(expanded.orbital_weights.shape[2])
-        extra["band_orb"] = np.asarray(expanded.orbital_weights, dtype=float)
-        labels = list(orbital_labels) if orbital_labels else []
-        if len(labels) < n_orb:                 # 兜底: 不足的名字用序号占位
-            labels += [f"orb{i}" for i in range(len(labels), n_orb)]
-        extra["orb_labels"] = np.array(labels[:n_orb])
+    if provenance:
+        extra.update({key: (np.array(value) if isinstance(value, str) else value)
+                      for key, value in provenance.items()})
     np.savez_compressed(
         path,
         A=a,

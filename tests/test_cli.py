@@ -1,20 +1,17 @@
-"""CLI 测试: unfoldfs gen / unfold / info。
+"""CLI 测试: unfoldfs gen / unfold / band / fs / info。
 
 **为什么用合成的小体系而不是 tests/data 的 fixture**:
 fixture 是 3x3x1 MoS2 超胞, EIGENVAL 只有 2 个 k 点, 而"满网格 -> 超胞 k"
 的折叠要求 k 点集合来自某个均匀网格 —— M=diag(3,3,1) 下均匀网格折出的超胞 k
 的第 1 个分量只能是 j/(P1/3), 凑不出 fixture 的 (0.1, 0, 0)。故这里造一个
-2 原子的正交原胞 + 3x1x1 超胞, 并**按设计**生成 PROCAR 的复投影系数, 使
-相位约定有明确的区分度(见 _U / _THETA 的注释)。
+2 原子的正交原胞 + 3x1x1 超胞, WAVECAR 用 conftest 的合成写入器现造
+(系数按带集中到单个候选等价类 ⇒ 单 G 主导度 = 1)。
 
-设计(与 scratch 里的数值搜索同源):
+设计:
   * 原胞 A = diag(3, 4, 5) Å, 2 个原子 (0,0,0) 与 (1/2,1/2,1/2);
-  * M = diag(3,1,1) -> 超胞 6 个原子, 每个原胞原子 3 个副本;
-  * 网格 P = (3,1,1) -> 满网格 3 点, 折成 1 个超胞 k (Gamma), det(M)=3
-    个候选原胞 k;
-  * 复投影系数取 c[band, ion] = Atilde_i(theta_b) * u_j: 副本相位沿 a 方向
-    差 2pi/3, 因此 s1 = +/-1 给出不同的权重分布(主导度 0.655 vs 0.594,
-    相对差 9% —— 远离退化区, 不会触发"约定由噪声决定"的告警)。
+  * M = diag(3,1,1) -> 超胞 6 个原子, det(M)=3 个候选原胞 k;
+  * 网格 P = (3,1,1) -> 满网格 3 点, 折成 1 个超胞 k (Gamma);
+  * 每条带的权重落在候选 b % det(M) 上 ⇒ 每个候选都有带, 展开能走完。
 """
 import ast
 import os
@@ -36,8 +33,11 @@ from unfoldfs.grid import (GridSpec, build_grid_map,
                            filter_ops_by_grid_detailed, load_grid_map,
                            primitive_grid_points, save_grid_map,
                            write_kpoints)
-from unfoldfs.vaspio import read_eigenval, read_procar
-from tests.conftest import FIXTURE_EIGENVAL, FIXTURE_PRIMCELL
+from tests.conftest import (FIXTURE_EIGENVAL, FIXTURE_PRIMCELL,
+                            synthetic_wavecar_for_supercell)
+
+# 合成 WAVECAR 的截断能(eV): 取小值让平面波数只有几百, 写文件要快
+_WENCUT = 60.0
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 
@@ -53,12 +53,6 @@ _DOS_EF = -5.0
 # 带隙为 0。这才是"金属"(不是"有带隙 + 带边分数占据")。
 _METAL_BAND_ENERGIES = (-10.0, -6.0, _DOS_EF, _DOS_EF)
 
-# 副本相位模式 u: 让 s1=+1/-1 的单 G 主导度明显不同
-_U = np.array([0.1027125684732821 - 0.21014635803702303j,
-                0.23240310131893024 - 0.7116491117596169j,
-                0.5501292501189036 + 1.001533391119041j])
-# 每个带的原子振幅相位(让不同带落到不同的候选 G 上)
-_THETA = (0.0, np.pi / 4, np.pi / 2, 3 * np.pi / 4)
 # 均匀网格: 3 个满网格点折成 1 个超胞 k
 _SPEC = GridSpec(p=(3, 1, 1), grid_type="gamma", shift=(0.0, 0.0, 0.0))
 
@@ -167,43 +161,31 @@ def _write_mini_system(directory, occupations=None, band_energies=None,
             fh.write("  %14.6f 0.0000E+00 0.0000E+00\n"
                      % (-10.0 + i * 20.0 / 300.0))
 
-    coeffs = np.zeros((len(energies), n_ions, 1), dtype=complex)
-    for b, theta in enumerate(_THETA[:len(energies)]):
-        at = np.array([1.0 + 0j, np.exp(1j * theta)])
-        for i in range(len(_PRIM_FRAC)):
-            for j in range(n_copies):
-                coeffs[b, i * n_copies + j, 0] = at[i] * _U[j]
-    with open(os.path.join(directory, "PROCAR"), "w", encoding="utf-8") as fh:
-        fh.write("PROCAR lm decomposed + phase\n")
-        fh.write("# of k-points: %3d         # of bands:  %d"
-                 "         # of ions: %4d\n"
-                 % (len(kpts), len(energies), n_ions))
-        fh.write("\n")
-        for ik, kfrac in enumerate(kpts):
-            fh.write(" k-point %5d :    %.8f %.8f %.8f"
-                     "     weight = 1.00000000\n"
-                     % (ik + 1, kfrac[0], kfrac[1], kfrac[2]))
-            for b, e in enumerate(energies_per_k[ik]):
-                fh.write("\n")
-                fh.write("band  %5d # energy  %14.8f # occ.  1.00000000\n"
-                         % (b + 1, e))
-                fh.write("\n")
-                fh.write("ion      s     tot\n")
-                tot = 0.0
-                for i in range(n_ions):
-                    m2 = abs(coeffs[b, i, 0]) ** 2
-                    tot += m2
-                    fh.write("  %3d  %12.8f  %12.8f\n" % (i + 1, m2, m2))
-                fh.write("tot   %12.8f  %12.8f\n" % (tot, tot))
-                fh.write("ion      s\n")
-                for i in range(n_ions):
-                    c = coeffs[b, i, 0]
-                    fh.write("  %3d %14.8f %14.8f %14.8f\n"
-                             % (i + 1, c.real, c.imag, abs(c) ** 2))
+    # 权重来自 WAVECAR(平面波路线)—— 见 _write_mini_wavecar
     return directory
 
 
-def _write_grid_map(directory, spec=_SPEC):
+def _write_mini_wavecar(directory, k_fracs, nbands=4, m=None, band_class=None):
+    """给迷你体系写一个合成 WAVECAR(与目录里的 EIGENVAL/POSCAR 自洽)。
+
+    k_fracs   : 超胞分数 k(必须与 EIGENVAL 的 k 逐点一致);
+    nbands    : 带数(必须 >= EIGENVAL 的带数);
+    band_class: 每条带的权重所在的候选号(缺省 = b % det(M) ⇒ 每个候选都有带;
+                传 -1 的项表示该带的系数摊到所有类上)。
+    """
+    m = _M if m is None else np.asarray(m, dtype=int)
+    if band_class is None:
+        det = int(round(abs(np.linalg.det(m.astype(float)))))
+        band_class = np.arange(nbands) % det
+    path = os.path.join(directory, "WAVECAR")
+    synthetic_wavecar_for_supercell(
+        path, np.asarray(m, dtype=float) @ _A_PRIM, _WENCUT,
+        np.atleast_2d(np.asarray(k_fracs, dtype=float)),
+        m.astype(float), band_class, np.random.default_rng(20261129))
+    return path
+
+
+def _write_grid_map(directory, spec=_SPEC, extra_dropped=()):
     """写出 grid_map.npz(均匀网格 -> 超胞 k 的映射)。"""
     prim = read_poscar(os.path.join(directory, "PRIMCELL.vasp"))
     sc = read_poscar(os.path.join(directory, "POSCAR"))
@@ -214,17 +196,19 @@ def _write_grid_map(directory, spec=_SPEC):
     ops, dropped_grid = filter_ops_by_grid_detailed(all_ops, grid)
     gm = build_grid_map(spec, grid, ops, tr, reciprocal(prim.lattice),
                         reciprocal(sc.lattice),
-                        dropped=tuple(dropped) + tuple(dropped_grid))
+                        dropped=tuple(dropped) + tuple(dropped_grid)
+                        + tuple(extra_dropped))
     save_grid_map(os.path.join(directory, "grid_map.npz"), gm)
     return gm
 
 
 @pytest.fixture()
 def mini_run(tmp_path):
-    """一个自洽的迷你 VASP 计算目录(含 grid_map.npz)。"""
+    """一个自洽的迷你 VASP 计算目录(含 grid_map.npz 与合成 WAVECAR)。"""
     directory = tmp_path / "run"
     _write_mini_system(str(directory))
     _write_grid_map(str(directory))
+    _write_mini_wavecar(str(directory), [(0.0, 0.0, 0.0)])
     return directory
 
 
@@ -279,10 +263,13 @@ def test_gen_writes_kpoints_gridmap_and_incar(tmp_path):
     tags = _parse_incar(incar)
     # 生效值(不是子串匹配 —— 注释里也有 "ISYM = 0" 这几个字)
     assert tags["ISYM"] == "0"
-    assert tags["LORBIT"] == "12"
     assert tags["ISMEAR"] == "1"
     assert tags["SIGMA"] == "0.2"
+    # 硬要求只剩 ISYM=0 与 LWAVE=.TRUE.(平面波路线读 WAVECAR 的平面波系数);
+    # LORBIT 已随轨道投影路线一起移除, 生效值与正文里都不该再出现
     assert tags["LWAVE"] == ".TRUE."
+    assert "LORBIT" not in tags
+    assert "LORBIT" not in incar
 
 
 def test_gen_incar_does_not_recommend_the_tetrahedron_method(tmp_path):
@@ -491,10 +478,12 @@ def test_unfold_raises_when_k_point_count_does_not_match(tmp_path, mini_run,
         text = fh.read()
     with open(os.path.join(run, "EIGENVAL"), "w", encoding="utf-8") as fh:
         fh.write(text)
-    rc = cli.main(["unfold", "--dir", run, "--outdir", str(tmp_path / "fs")])
+    rc = cli.main(["unfold", "--dir", run, "--wavecar",
+                   os.path.join(run, "WAVECAR"),
+                   "--outdir", str(tmp_path / "fs")])
     assert rc != 0
     err = capsys.readouterr().err
-    # 必须正是 k 点数守卫的消息(删掉守卫后会是 PROCAR 的另一条消息)
+    # 必须正是 k 点数守卫的消息(守卫在展开之前, 与 WAVECAR 无关)
     assert "VASP 算出的 k 点数 2 != grid_map 记录 1" in err
     assert "Traceback" not in err
 
@@ -502,6 +491,7 @@ def test_unfold_raises_when_k_point_count_does_not_match(tmp_path, mini_run,
 def test_unfold_reports_a_missing_file_without_traceback(tmp_path, capsys):
     """M3: 缺文件是用户错误, 不该甩一脸 traceback。"""
     rc = cli.main(["unfold", "--dir", str(tmp_path / "nope"),
+                   "--wavecar", str(tmp_path / "nope.wave"),
                    "--outdir", str(tmp_path / "fs")])
     assert rc != 0
     err = capsys.readouterr().err
@@ -512,7 +502,8 @@ def test_unfold_reports_a_missing_file_without_traceback(tmp_path, capsys):
 def test_unfold_produces_all_four_output_files(tmp_path, mini_run):
     """交付面 = 4 种格式(FS.grd 已删除: 没有任何标准读取器)。"""
     fs = tmp_path / "fs"
-    rc = cli.main(["unfold", "--dir", str(mini_run), "--outdir", str(fs)])
+    rc = cli.main(["unfold", "--dir", str(mini_run), "--wavecar",
+                   str(mini_run / "WAVECAR"), "--outdir", str(fs)])
     assert rc == 0
     for name in ("FS.cube", "FS.bxsf", "A(k,E).npz"):
         assert (fs / name).is_file(), name
@@ -533,36 +524,62 @@ def test_unfold_produces_all_four_output_files(tmp_path, mini_run):
 
 
 def test_unfold_prints_fermi_energy(mini_run, capsys):
-    cli.main(["unfold", "--dir", str(mini_run), "--outdir",
-              str(mini_run.parent / "fs")])
+    cli.main(["unfold", "--dir", str(mini_run), "--wavecar",
+              str(mini_run / "WAVECAR"),
+              "--outdir", str(mini_run.parent / "fs")])
     out = capsys.readouterr().out
     assert "E_F" in out
     assert "-5.950000 eV" in out
 
 
-def test_unfold_with_orbitals_writes_orbital_weights(tmp_path, mini_run):
-    """--orbitals: 逐轨道谱权重必须落进 npz, 且**默认不写**(不占体积)。"""
-    fs = tmp_path / "fs_orb"
-    rc = cli.main(["unfold", "--dir", str(mini_run), "--outdir", str(fs),
-                   "--orbitals"])
-    assert rc == 0
-    npz = np.load(str(fs / "A(k,E).npz"))
-    assert "band_orb" in npz.files
-    assert "orb_labels" in npz.files
-    n_points, n_band, n_orb = npz["band_orb"].shape
-    assert npz["band_w"].shape[:2] == (n_points, n_band)
-    assert len(npz["orb_labels"]) == n_orb
-    # 轨道名必须来自 PROCAR 表头(不是写死的标准九轨道顺序)
-    assert all(str(x) for x in npz["orb_labels"])
+def test_unfold_rejects_a_wavecar_with_too_few_bands(tmp_path, mini_run,
+                                                     capsys):
+    """WAVECAR 侧守卫: 带数少于 EIGENVAL ⇒ 两个文件不是同一次计算, 必须报错。"""
+    run = str(mini_run)
+    _write_mini_wavecar(run, [(0.0, 0.0, 0.0)], nbands=4,
+                        band_class=np.zeros(2, dtype=int))    # 只有 2 条带
+    rc = cli.main(["unfold", "--dir", run, "--wavecar",
+                   os.path.join(run, "WAVECAR"),
+                   "--outdir", str(tmp_path / "fs")])
+    assert rc != 0
+    err = capsys.readouterr().err
+    assert "条带" in err
+    assert "Traceback" not in err
 
 
-def test_unfold_without_orbitals_does_not_write_band_orb(tmp_path, mini_run):
-    """默认路径不写 band_orb —— 逐轨道权重会显著增大 npz。"""
+def test_unfold_rejects_a_wavecar_whose_k_points_do_not_match(tmp_path, mini_run,
+                                                              capsys):
+    """WAVECAR 侧守卫: k 点集合与 k 列表对不上 ⇒ 必须报错, 不能静默取最近的 k。"""
+    run = str(mini_run)
+    _write_mini_wavecar(run, [(0.5, 0.0, 0.0)])    # k 与 grid_map 的 Γ 不一致
+    rc = cli.main(["unfold", "--dir", run, "--wavecar",
+                   os.path.join(run, "WAVECAR"),
+                   "--outdir", str(tmp_path / "fs")])
+    assert rc != 0
+    err = capsys.readouterr().err
+    assert "找不到" in err
+    assert "Traceback" not in err
+
+
+def test_unfold_orbitals_flag_no_longer_exists():
+    """--orbitals 已随轨道投影路线一起移除 —— argparse 必须拒绝它。"""
+    parser = cli.build_parser()
+    with pytest.raises(SystemExit):
+        parser.parse_args(["unfold", "--dir", "x", "--wavecar", "w",
+                           "--orbitals"])
+    with pytest.raises(SystemExit):
+        parser.parse_args(["fs", "--npz", "x", "--prim", "p", "--orbitals"])
+
+
+def test_unfold_does_not_write_per_orbital_weights(tmp_path, mini_run):
+    """npz 里**没有**逐轨道权重(band_orb/orb_labels 已随轨道投影路线移除)。"""
     fs = tmp_path / "fs_plain"
-    rc = cli.main(["unfold", "--dir", str(mini_run), "--outdir", str(fs)])
+    rc = cli.main(["unfold", "--dir", str(mini_run), "--wavecar",
+                   str(mini_run / "WAVECAR"), "--outdir", str(fs)])
     assert rc == 0
     npz = np.load(str(fs / "A(k,E).npz"))
     assert "band_orb" not in npz.files
+    assert "orb_labels" not in npz.files
 
 
 def test_fs_subcommand_runs_on_an_unfolded_npz(tmp_path, mini_run, capsys):
@@ -572,7 +589,9 @@ def test_fs_subcommand_runs_on_an_unfolded_npz(tmp_path, mini_run, capsys):
     原因, 且**不能**吐 traceback。
     """
     fs = tmp_path / "fs"
-    assert cli.main(["unfold", "--dir", str(mini_run), "--outdir", str(fs)]) == 0
+    assert cli.main(["unfold", "--dir", str(mini_run), "--wavecar",
+                     str(mini_run / "WAVECAR"),
+                     "--outdir", str(fs)]) == 0
     rc = cli.main(["fs", "--npz", str(fs / "A(k,E).npz"),
                    "--prim", str(mini_run / "PRIMCELL.vasp")])
     captured = capsys.readouterr()
@@ -594,9 +613,11 @@ def test_unfold_symmetrizes_by_default_and_no_symmetrize_disables_it(tmp_path,
     """
     out_sym = tmp_path / "fs_sym"
     out_raw = tmp_path / "fs_raw"
-    assert cli.main(["unfold", "--dir", str(mini_run),
+    assert cli.main(["unfold", "--dir", str(mini_run), "--wavecar",
+                     str(mini_run / "WAVECAR"),
                      "--outdir", str(out_sym)]) == 0
-    assert cli.main(["unfold", "--dir", str(mini_run), "--outdir", str(out_raw),
+    assert cli.main(["unfold", "--dir", str(mini_run), "--wavecar",
+                     str(mini_run / "WAVECAR"), "--outdir", str(out_raw),
                      "--no-symmetrize"]) == 0
     a_sym = np.load(str(out_sym / "A(k,E).npz"))["A"]
     a_raw = np.load(str(out_raw / "A(k,E).npz"))["A"]
@@ -617,13 +638,14 @@ def test_unfold_symmetrizes_by_default_and_no_symmetrize_disables_it(tmp_path,
 
 def test_unfold_reports_the_symmetrization_state(mini_run, tmp_path, capsys):
     """CLI 必须**说清**默认是对称化的, 以及 --no-symmetrize 的后果。"""
-    cli.main(["unfold", "--dir", str(mini_run), "--outdir",
-              str(tmp_path / "fs")])
+    cli.main(["unfold", "--dir", str(mini_run), "--wavecar",
+              str(mini_run / "WAVECAR"), "--outdir", str(tmp_path / "fs")])
     out = capsys.readouterr().out
     assert "点群对称化" in out
     assert "已启用" in out
-    cli.main(["unfold", "--dir", str(mini_run), "--outdir",
-              str(tmp_path / "fs2"), "--no-symmetrize"])
+    cli.main(["unfold", "--dir", str(mini_run), "--wavecar",
+              str(mini_run / "WAVECAR"), "--outdir", str(tmp_path / "fs2"),
+              "--no-symmetrize"])
     out = capsys.readouterr().out
     assert "已关闭" in out
 
@@ -636,7 +658,7 @@ def test_unfold_help_documents_the_symmetrization_switch(capsys):
     assert "对称化" in out
 
 
-# ------------------------------------------------------------------ det(M)=1 直通模式
+# ------------------------------------------------------------------ det(M)=1
 
 def _primitive_run(directory):
     """det(M)=1 的迷你计算目录: "超胞"就是原胞, 3 个 k 点(3x1x1 网格)。"""
@@ -645,110 +667,29 @@ def _primitive_run(directory):
                                  (1.0 / 3.0, 0.0, 0.0),
                                  (2.0 / 3.0, 0.0, 0.0)])
     _write_grid_map(directory)
+    _write_mini_wavecar(directory, [(0.0, 0.0, 0.0),
+                                    (1.0 / 3.0, 0.0, 0.0),
+                                    (2.0 / 3.0, 0.0, 0.0)],
+                        m=np.eye(3, dtype=int))
     return directory
 
 
-def test_unfold_works_for_a_primitive_cell_run(tmp_path):
-    """det(M)=1(原胞当超胞)时 unfold 必须**照常工作**, 4 个费米面文件齐全。
+def test_unfold_rejects_a_primitive_cell_run_cleanly(tmp_path, capsys):
+    """det(M)=1(原胞当超胞)**没有展开可言** —— 必须干净地报错, 不甩 traceback。
 
-    原来这里抛"4 种相位约定没有区分度"—— 用户要的正是原胞的费米面。
+    旧的"原胞直通"分支(权重 = 轨道投影的非相干和)已随轨道投影路线一起移除;
+    原胞直算的参考谱函数请用 scripts/analysis/primitive_reference.py。
     """
     run = _primitive_run(str(tmp_path / "run"))
-    fs = tmp_path / "fs"
-    rc = cli.main(["unfold", "--dir", run, "--outdir", str(fs)])
-    assert rc == 0
-    for name in ("FS.cube", "FS.bxsf", "A(k,E).npz", "band.1"):
-        assert (fs / name).is_file(), name
-    cube = read_cube(str(fs / "FS.cube"))
-    assert cube["field"].size == 3          # 3 个网格点
-    npz = np.load(str(fs / "A(k,E).npz"))
-    assert npz["A"].shape == (3, 401)
-
-
-def test_unfold_reports_the_primitive_direct_mode(tmp_path, capsys):
-    """直通模式必须在输出里说清"没有展开、权重是轨道投影"。"""
-    run = _primitive_run(str(tmp_path / "run"))
-    rc = cli.main(["unfold", "--dir", run, "--outdir", str(tmp_path / "fs")])
-    assert rc == 0
-    out = capsys.readouterr().out
-    assert "原胞直通" in out
-    assert "det(M)=1" in out
-    # 直通模式没有相位约定可择优 ⇒ 不能打印一个假的"主导度 1.0000"
-    assert "单 G 主导度" not in out
-
-
-def test_primitive_direct_weights_match_the_orbital_projection_sums(tmp_path):
-    """端到端核对: 直通模式的权重 = Σ_{ion,lm}|c|²(逐带逐 k)。
-
-    参照物是 PROCAR **自己报的** |c|²(复投影块最后一列)—— 两条独立的
-    路径(复系数求模方 vs VASP 直接打印)必须一致到打印精度。
-    """
-    run = _primitive_run(str(tmp_path / "run"))
-    fs = tmp_path / "fs"
-    assert cli.main(["unfold", "--dir", run, "--outdir", str(fs)]) == 0
-
-    procar = read_procar(os.path.join(run, "PROCAR"))
-    band = read_eigenval(os.path.join(run, "EIGENVAL"))
-    # 从 PROCAR 文本里独立地把"每个离子那一行的最后一列"(= |c|² 总和)读出来
-    printed = _procar_reported_c2(os.path.join(run, "PROCAR"))
-    expect = printed.sum(axis=2)                       # (n_k, n_band) Σ_ion |c|²
-    order = np.argsort(band.energies, axis=1, kind="stable")
-    expect = np.take_along_axis(expect, order, axis=1)
-
-    # 权重本身: 用 unfold 的内部接口再算一遍(与 npz 无关的独立核对)
-    weights = _primitive_direct_weights(run)
-    # PROCAR 只印 3 位小数 ⇒ 两条路径只能一致到打印精度(实测 ~1e-3)
-    assert np.allclose(weights, expect, rtol=5e-3, atol=1e-12)
-    # 而工具的权重与"从复系数现算的 Σ|c|²"是**精确**一致的
-    exact = np.sum(np.abs(procar.coeffs) ** 2, axis=(2, 3))
-    exact = np.take_along_axis(exact, order, axis=1)
-    assert np.allclose(weights, exact, rtol=1e-12, atol=0.0)
-
-
-def _procar_reported_c2(path):
-    """独立解析 PROCAR: 复投影块每一行**最后一列**(= VASP 报的 |c|²)。
-
-    只用文本解析, 不碰 unfoldfs.vaspio —— 目的是给工具的权重算一条
-    **独立**的参照路径。返回 (n_k, n_band, n_ions)。
-    """
-    lines = pathlib.Path(path).read_text(encoding="utf-8").splitlines()
-    head = lines[1]
-    n_k = int(head.split("# of k-points:")[1].split()[0])
-    n_band = int(head.split("# of bands:")[1].split()[0])
-    n_ions = int(head.split("# of ions:")[1].split()[0])
-    n_cplx = 4                       # 1 个轨道 -> (Re, Im) + |c|²
-    out = []
-    for line in lines:
-        s = line.strip()
-        if not s or not s[0].isdigit():
-            continue
-        parts = s.split()
-        if len(parts) != n_cplx:
-            continue
-        out.append(float(parts[-1]))
-    arr = np.array(out)
-    assert arr.size == n_k * n_band * n_ions, (arr.size, n_k, n_band, n_ions)
-    return arr.reshape(n_k, n_band, n_ions)
-
-
-def _primitive_direct_weights(run_dir):
-    """用工具自己的 unfold 路径再算一遍直通模式的权重(逐带逐 k)。"""
-    from unfoldfs.geometry import (read_poscar, read_transmat, reciprocal,
-                                   resolve_transform)
-    from unfoldfs.unfold import build_atom_copies, unfold_supercell
-    prim = read_poscar(os.path.join(run_dir, "PRIMCELL.vasp"))
-    sc = read_poscar(os.path.join(run_dir, "POSCAR"))
-    tr = resolve_transform(sc, prim,
-                           read_transmat(os.path.join(run_dir, "TRANSMAT.in")))
-    copies = build_atom_copies(prim, sc, tr)
-    band = read_eigenval(os.path.join(run_dir, "EIGENVAL"))
-    procar = read_procar(os.path.join(run_dir, "PROCAR"))
-    gm = load_grid_map(os.path.join(run_dir, "grid_map.npz"))
-    res = unfold_supercell(band, procar, tr, copies, tr.m_eff, prim.lattice,
-                            prim.positions @ prim.lattice,
-                            reciprocal(prim.lattice), reciprocal(sc.lattice),
-                            gm.k_super)
-    return res.weights[:, 0, :]
+    rc = cli.main(["unfold", "--dir", run, "--wavecar",
+                   os.path.join(run, "WAVECAR"),
+                   "--outdir", str(tmp_path / "fs")])
+    assert rc != 0
+    err = capsys.readouterr().err
+    assert "没有展开可言" in err
+    assert "det(M) == 1" in err
+    assert "Traceback" not in err
+    assert not (tmp_path / "fs").exists(), "拒绝执行时不能留下任何输出文件"
 
 
 def test_unfold_warns_when_the_highest_band_is_occupied(tmp_path, capsys):
@@ -756,7 +697,10 @@ def test_unfold_warns_when_the_highest_band_is_occupied(tmp_path, capsys):
     run = tmp_path / "run"
     _write_mini_system(str(run), occupations=(1.0, 1.0, 1.0, 1.0))
     _write_grid_map(str(run))
-    rc = cli.main(["unfold", "--dir", str(run), "--outdir", str(tmp_path / "fs")])
+    _write_mini_wavecar(str(run), [(0.0, 0.0, 0.0)])
+    rc = cli.main(["unfold", "--dir", str(run), "--wavecar",
+                   os.path.join(str(run), "WAVECAR"),
+                   "--outdir", str(tmp_path / "fs")])
     assert rc == 0
     err = capsys.readouterr().err
     assert "NBANDS" in err
@@ -773,7 +717,8 @@ def test_unfold_warns_when_the_highest_band_is_occupied(tmp_path, capsys):
 def test_ef_modes_have_the_documented_semantics(tmp_path, mini_run, ef_arg,
                                                 expected):
     fs = tmp_path / ("fs_" + ef_arg.replace("-", "m").replace(".", "p"))
-    cli.main(["unfold", "--dir", str(mini_run), "--ef", ef_arg,
+    cli.main(["unfold", "--dir", str(mini_run), "--wavecar",
+              str(mini_run / "WAVECAR"), "--ef", ef_arg,
               "--outdir", str(fs)])
     npz = np.load(str(fs / "A(k,E).npz"))
     assert float(npz["ef"]) == pytest.approx(expected, abs=1e-9)
@@ -792,8 +737,10 @@ def test_ef_auto_takes_the_vbm_when_the_doscar_ef_sits_inside_the_gap(tmp_path):
     run = tmp_path / "run"
     _write_mini_system(str(run), occupations=(1.0, 1.0, 0.4, 0.0))
     _write_grid_map(str(run))
+    _write_mini_wavecar(str(run), [(0.0, 0.0, 0.0)])
     fs = tmp_path / "fs"
-    cli.main(["unfold", "--dir", str(run), "--outdir", str(fs)])
+    cli.main(["unfold", "--dir", str(run), "--wavecar",
+              os.path.join(str(run), "WAVECAR"), "--outdir", str(fs)])
     npz = np.load(str(fs / "A(k,E).npz"))
     assert float(npz["ef"]) == pytest.approx(-6.0 + 0.05, abs=1e-9)
     # 关键: **不是**带隙中央的 DOSCAR E_F
@@ -811,8 +758,10 @@ def test_ef_auto_uses_doscar_fermi_for_a_real_metal(tmp_path):
     _write_mini_system(str(run), occupations=(1.0, 1.0, 0.6, 0.0),
                        band_energies=_METAL_BAND_ENERGIES)
     _write_grid_map(str(run))
+    _write_mini_wavecar(str(run), [(0.0, 0.0, 0.0)])
     fs = tmp_path / "fs"
-    cli.main(["unfold", "--dir", str(run), "--outdir", str(fs)])
+    cli.main(["unfold", "--dir", str(run), "--wavecar",
+              os.path.join(str(run), "WAVECAR"), "--outdir", str(fs)])
     npz = np.load(str(fs / "A(k,E).npz"))
     assert float(npz["vbm"]) == pytest.approx(_DOS_EF, abs=1e-9)
     assert float(npz["cbm"]) == pytest.approx(_DOS_EF, abs=1e-9)
@@ -826,8 +775,10 @@ def test_ef_auto_does_not_take_the_in_gap_doscar_ef_for_a_gapped_system(tmp_path
     run = tmp_path / "run"
     _write_mini_system(str(run), occupations=(1.0, 1.0, 0.4, 0.0))
     _write_grid_map(str(run))
+    _write_mini_wavecar(str(run), [(0.0, 0.0, 0.0)])
     fs = tmp_path / "fs"
-    rc = cli.main(["unfold", "--dir", str(run), "--outdir", str(fs)])
+    rc = cli.main(["unfold", "--dir", str(run), "--wavecar",
+                   os.path.join(str(run), "WAVECAR"), "--outdir", str(fs)])
     assert rc == 0
     err = capsys.readouterr().err
     assert "落在带隙内" in err
@@ -839,8 +790,10 @@ def test_ef_auto_semiconductor_uses_vbm_plus_delta(tmp_path):
     run = tmp_path / "run"
     _write_mini_system(str(run), occupations=(1.0, 1.0, 0.0, 0.0))
     _write_grid_map(str(run))
+    _write_mini_wavecar(str(run), [(0.0, 0.0, 0.0)])
     fs = tmp_path / "fs"
-    cli.main(["unfold", "--dir", str(run), "--outdir", str(fs)])
+    cli.main(["unfold", "--dir", str(run), "--wavecar",
+              os.path.join(str(run), "WAVECAR"), "--outdir", str(fs)])
     npz = np.load(str(fs / "A(k,E).npz"))
     assert float(npz["ef"]) == pytest.approx(-6.0 + 0.05, abs=1e-9)
 
@@ -882,6 +835,7 @@ def _write_multi_k_run(directory, band_e, occ_per_k, dos_ef):
     _write_mini_system(directory, band_energies=band_e,
                        k_points=[tuple(k) for k in gm.k_super],
                        occ_per_k=occ_per_k, dos_ef=dos_ef)
+    _write_mini_wavecar(directory, [tuple(k) for k in gm.k_super])
     return gm
 
 
@@ -895,8 +849,9 @@ def test_unfold_does_not_refuse_a_metal_whose_doscar_ef_sits_in_the_apparent_gap
     run = tmp_path / "run"
     _write_multi_k_run(str(run), _METAL_BAND_E, _METAL_BAND_OCC, _METAL_DOS_EF)
     fs = tmp_path / "fs"
-    rc = cli.main(["unfold", "--dir", str(run), "--ef", "doscar",
-                   "--outdir", str(fs)])
+    rc = cli.main(["unfold", "--dir", str(run), "--wavecar",
+                   os.path.join(str(run), "WAVECAR"),
+                   "--ef", "doscar", "--outdir", str(fs)])
     assert rc == 0
     err = capsys.readouterr().err
     assert "落在带隙内" not in err
@@ -909,7 +864,9 @@ def test_unfold_auto_takes_the_doscar_ef_for_a_metal(tmp_path):
     run = tmp_path / "run"
     _write_multi_k_run(str(run), _METAL_BAND_E, _METAL_BAND_OCC, _METAL_DOS_EF)
     fs = tmp_path / "fs"
-    cli.main(["unfold", "--dir", str(run), "--ef", "auto", "--outdir", str(fs)])
+    cli.main(["unfold", "--dir", str(run), "--wavecar",
+              os.path.join(str(run), "WAVECAR"),
+              "--ef", "auto", "--outdir", str(fs)])
     npz = np.load(str(fs / "A(k,E).npz"))
     assert float(npz["ef"]) == pytest.approx(_METAL_DOS_EF, abs=1e-9)
     assert float(npz["ef"]) != pytest.approx(-5.8 + 0.05, abs=1e-9)
@@ -921,8 +878,9 @@ def test_unfold_still_refuses_a_semiconductor_whose_doscar_ef_sits_in_the_gap(
     run = tmp_path / "run"
     _write_multi_k_run(str(run), _SEMI_BAND_E, _SEMI_BAND_OCC, _SEMI_DOS_EF)
     fs = tmp_path / "fs"
-    rc = cli.main(["unfold", "--dir", str(run), "--ef", "doscar",
-                   "--outdir", str(fs)])
+    rc = cli.main(["unfold", "--dir", str(run), "--wavecar",
+                   os.path.join(str(run), "WAVECAR"),
+                   "--ef", "doscar", "--outdir", str(fs)])
     assert rc != 0
     err = capsys.readouterr().err
     assert "落在带隙内" in err
@@ -934,7 +892,9 @@ def test_unfold_auto_keeps_the_vbm_for_a_smeared_semiconductor(tmp_path):
     run = tmp_path / "run"
     _write_multi_k_run(str(run), _SEMI_BAND_E, _SEMI_BAND_OCC, _SEMI_DOS_EF)
     fs = tmp_path / "fs"
-    cli.main(["unfold", "--dir", str(run), "--ef", "auto", "--outdir", str(fs)])
+    cli.main(["unfold", "--dir", str(run), "--wavecar",
+              os.path.join(str(run), "WAVECAR"),
+              "--ef", "auto", "--outdir", str(fs)])
     npz = np.load(str(fs / "A(k,E).npz"))
     assert float(npz["ef"]) == pytest.approx(-5.8 + 0.05, abs=1e-9)
     assert float(npz["ef"]) != pytest.approx(_SEMI_DOS_EF, abs=1e-9)
@@ -953,9 +913,11 @@ def test_unfold_refuses_when_the_chosen_ef_sits_deep_inside_the_gap(tmp_path,
     run = tmp_path / "run"
     _write_mini_system(str(run), occupations=(1.0, 1.0, 0.4, 0.0))
     _write_grid_map(str(run))
+    _write_mini_wavecar(str(run), [(0.0, 0.0, 0.0)])
     fs = tmp_path / "fs"
-    rc = cli.main(["unfold", "--dir", str(run), "--ef", "doscar",
-                   "--outdir", str(fs)])
+    rc = cli.main(["unfold", "--dir", str(run), "--wavecar",
+                   os.path.join(str(run), "WAVECAR"),
+                   "--ef", "doscar", "--outdir", str(fs)])
     assert rc != 0
     err = capsys.readouterr().err
     assert "落在带隙内" in err
@@ -967,9 +929,11 @@ def test_unfold_refuses_when_auto_lands_deep_inside_the_gap(tmp_path, capsys):
     run = tmp_path / "run"
     _write_mini_system(str(run), occupations=(1.0, 1.0, 0.4, 0.0))
     _write_grid_map(str(run))
+    _write_mini_wavecar(str(run), [(0.0, 0.0, 0.0)])
     fs = tmp_path / "fs"
-    rc = cli.main(["unfold", "--dir", str(run), "--ef", "auto",
-                   "--delta", "1.0", "--outdir", str(fs)])
+    rc = cli.main(["unfold", "--dir", str(run), "--wavecar",
+                   os.path.join(str(run), "WAVECAR"),
+                   "--ef", "auto", "--delta", "1.0", "--outdir", str(fs)])
     assert rc != 0
     err = capsys.readouterr().err
     assert "落在带隙内" in err
@@ -981,9 +945,11 @@ def test_unfold_numeric_ef_inside_the_gap_warns_but_continues(tmp_path, capsys):
     run = tmp_path / "run"
     _write_mini_system(str(run), occupations=(1.0, 1.0, 0.4, 0.0))
     _write_grid_map(str(run))
+    _write_mini_wavecar(str(run), [(0.0, 0.0, 0.0)])
     fs = tmp_path / "fs"
-    rc = cli.main(["unfold", "--dir", str(run), "--ef", "-5.0",
-                   "--outdir", str(fs)])
+    rc = cli.main(["unfold", "--dir", str(run), "--wavecar",
+                   os.path.join(str(run), "WAVECAR"),
+                   "--ef", "-5.0", "--outdir", str(fs)])
     assert rc == 0
     err = capsys.readouterr().err
     assert "落在带隙内" in err
@@ -1029,8 +995,9 @@ def test_unfold_without_eigenval_gives_an_actionable_message(tmp_path, mini_run,
     """
     run = str(mini_run)
     os.remove(os.path.join(run, "EIGENVAL"))
-    rc = cli.main(["unfold", "--dir", run, "--ef", "-3.5",
-                   "--outdir", str(tmp_path / "fs")])
+    rc = cli.main(["unfold", "--dir", run, "--wavecar",
+                   os.path.join(run, "WAVECAR"),
+                   "--ef", "-3.5", "--outdir", str(tmp_path / "fs")])
     assert rc != 0
     err = capsys.readouterr().err
     assert "EIGENVAL" in err
@@ -1047,8 +1014,9 @@ def test_unfold_without_eigenval_in_auto_mode_says_the_ef_selection_needs_it(
     """
     run = str(mini_run)
     os.remove(os.path.join(run, "EIGENVAL"))
-    rc = cli.main(["unfold", "--dir", run, "--ef", "auto",
-                   "--outdir", str(tmp_path / "fs")])
+    rc = cli.main(["unfold", "--dir", run, "--wavecar",
+                   os.path.join(run, "WAVECAR"),
+                   "--ef", "auto", "--outdir", str(tmp_path / "fs")])
     assert rc != 0
     err = capsys.readouterr().err
     assert "EIGENVAL" in err
@@ -1060,8 +1028,8 @@ def test_unfold_rejects_a_grid_map_that_does_not_match_the_structure(
         tmp_path, mini_run, capsys):
     """I3: grid_map 与 POSCAR/TRANSMAT 不自洽时必须**立刻**报错。
 
-    旧实现没有守卫, 错误发生在最贵的相位约定择优之后, 而且是一条看不懂的
-    ``IndexError: index 9 is out of bounds``。
+    不然错误发生在最贵的展开之后, 而且是一条看不懂的
+    ``IndexError``/候选对不上。
     """
     import dataclasses
     run = str(mini_run)
@@ -1072,7 +1040,9 @@ def test_unfold_rejects_a_grid_map_that_does_not_match_the_structure(
         m_inv=np.linalg.inv(wrong_m.astype(float)))
     save_grid_map(os.path.join(run, "grid_map.npz"),
                   dataclasses.replace(gm, transform=tr))
-    rc = cli.main(["unfold", "--dir", run, "--outdir", str(tmp_path / "fs")])
+    rc = cli.main(["unfold", "--dir", run, "--wavecar",
+                   os.path.join(run, "WAVECAR"),
+                   "--outdir", str(tmp_path / "fs")])
     assert rc != 0
     err = capsys.readouterr().err
     assert "不自洽" in err
@@ -1080,13 +1050,22 @@ def test_unfold_rejects_a_grid_map_that_does_not_match_the_structure(
     assert "IndexError" not in err
 
 
-def test_info_lists_the_dropped_symmetry_operations(mini_run, capsys):
-    """I5: info 必须列出被剔除的对称操作及原因(spec §7)。"""
-    rc = cli.main(["info", "--dir", str(mini_run)])
+def test_info_lists_the_dropped_symmetry_operations(tmp_path, capsys):
+    """I5: info 必须列出被剔除的对称操作及原因(spec §7)。
+
+    迷你体系的 γ 网格被所有整数旋转保持不变 ⇒ 真实剔除列表为空;
+    往 grid_map 里塞一条剔除记录, 专测"原因:"的打印路径。
+    """
+    run = tmp_path / "run"
+    _write_mini_system(str(run))
+    _write_grid_map(str(run), extra_dropped=(
+        (np.eye(3, dtype=int), np.zeros(3),
+         "该操作不把当前网格映射到自身(旋转把格点映到网格之外)"),))
+    rc = cli.main(["info", "--dir", str(run)])
     assert rc == 0
     out = capsys.readouterr().out
     assert "对称操作" in out
-    assert "保留" in out and "剔除" in out
+    assert "保留" in out and "剔除 1" in out
     assert "原因:" in out                # 剔除原因必须写出来
 
 
@@ -1123,11 +1102,6 @@ _MOS2_PRIMCELL = str(REPO_ROOT / "tests" / "data" / "PRIMCELL.vasp")
 _MOS2_M = np.array([[3, 0, 0], [0, 1, 0], [0, 0, 1]])
 _MOS2_ENERGIES = (-10.0, -6.0, -2.0, 1.0)
 _MOS2_DOS_EF = -5.0
-# 副本相位(沿 a 方向差 2pi/3): 让 4 种相位约定有区分度(实测相对差 ~9.6%)
-_MOS2_U = np.array([0.1027125684732821 - 0.21014635803702303j,
-                    0.23240310131893024 - 0.7116491117596169j,
-                    0.5501292501189036 + 1.001533391119041j])
-_MOS2_THETA = (0.0, np.pi / 4, np.pi / 2, 3 * np.pi / 4)
 
 
 def _write_mos2_supercell(directory):
@@ -1156,10 +1130,11 @@ def _write_mos2_supercell(directory):
 
 
 def _write_mos2_vasp_output(directory, k_points, n_ions):
-    """写合成的 EIGENVAL / PROCAR / DOSCAR。
+    """写合成的 EIGENVAL / DOSCAR / WAVECAR。
 
-    PROCAR 的复系数 = **原子相位**(随带与原子序号变) × **副本相位**(沿 a 方向
-    差 2pi/3)⇒ 展开能把态集中到唯一一个候选 G 上, 且 4 种相位约定有区分度。
+    WAVECAR 的系数按带集中到单个候选等价类上, 且候选号随 k 移动
+    (band b 的候选 = (b + ik) % det(M)) ⇒ 原始展开谱在点群下**不协变**
+    (对称相关的网格点拿到不同的权重)。
 
     占据数在 k 上跨过 0.5(第 3 条带在偶数/奇数 k 上分别 0 / 1)⇒ 金属 ⇒
     ``--ef auto`` 取 DOSCAR 的 E_F, 不会触发带隙检查的告警。
@@ -1181,36 +1156,6 @@ def _write_mos2_vasp_output(directory, k_points, n_ions):
             for b, e in enumerate(_MOS2_ENERGIES):
                 fh.write("  %5d %14.6f %10.6f\n" % (b + 1, e, occ[b]))
             fh.write("\n")
-    coeffs = np.zeros((n_band, n_ions, 1), dtype=complex)
-    for b, theta in enumerate(_MOS2_THETA):
-        for i in range(n_ions):
-            coeffs[b, i, 0] = np.exp(1j * theta * (i // 3)) * _MOS2_U[i % 3]
-    with open(os.path.join(directory, "PROCAR"), "w", encoding="utf-8") as fh:
-        fh.write("PROCAR lm decomposed + phase\n")
-        fh.write("# of k-points: %3d         # of bands:  %d"
-                 "         # of ions:  %4d\n" % (len(k_points), n_band, n_ions))
-        fh.write("\n")
-        for ik, kfrac in enumerate(k_points):
-            fh.write(" k-point %5d :    %.8f %.8f %.8f"
-                     "     weight = 1.00000000\n"
-                     % (ik + 1, kfrac[0], kfrac[1], kfrac[2]))
-            for b, e in enumerate(_MOS2_ENERGIES):
-                fh.write("\n")
-                fh.write("band  %5d # energy  %14.8f # occ.  1.00000000\n"
-                         % (b + 1, e))
-                fh.write("\n")
-                fh.write("ion      s     tot\n")
-                tot = 0.0
-                for i in range(n_ions):
-                    m2 = abs(coeffs[b, i, 0]) ** 2
-                    tot += m2
-                    fh.write("  %3d  %12.8f  %12.8f\n" % (i + 1, m2, m2))
-                fh.write("tot   %12.8f  %12.8f\n" % (tot, tot))
-                fh.write("ion      s\n")
-                for i in range(n_ions):
-                    c = coeffs[b, i, 0]
-                    fh.write("  %3d %14.8f %14.8f %14.8f\n"
-                             % (i + 1, c.real, c.imag, abs(c) ** 2))
     with open(os.path.join(directory, "DOSCAR"), "w", encoding="utf-8") as fh:
         fh.write("   %d   %d   1   0\n" % (n_ions, n_ions))
         fh.write("  1.000000000000000E+02  0.000000000000000E+00"
@@ -1223,6 +1168,16 @@ def _write_mos2_vasp_output(directory, k_points, n_ions):
         for i in range(301):
             fh.write("  %14.6f 0.0000E+00 0.0000E+00\n"
                      % (-10.0 + i * 20.0 / 300.0))
+    # WAVECAR: 晶胞 = 超胞晶格(与 POSCAR 一致), 候选号随 k 移动 ⇒ 谱不协变
+    prim = read_poscar(os.path.join(directory, "PRIMCELL.vasp"))
+    band_class = np.array([[(b + ik) % int(round(abs(np.linalg.det(
+        _MOS2_M.astype(float)))))
+        for b in range(n_band)] for ik in range(len(k_points))], dtype=int)
+    synthetic_wavecar_for_supercell(
+        os.path.join(directory, "WAVECAR"),
+        _MOS2_M.astype(float) @ prim.lattice, _WENCUT,
+        np.asarray(k_points, dtype=float), _MOS2_M.astype(float),
+        band_class, np.random.default_rng(20261129))
 
 
 def _mos2_run(tmp_path):
@@ -1271,7 +1226,9 @@ def test_unfold_default_output_is_covariant_under_the_full_point_group(tmp_path)
     """
     run, prim, gm = _mos2_run(tmp_path)
     fs = tmp_path / "fs"
-    assert cli.main(["unfold", "--dir", str(run), "--outdir", str(fs)]) == 0
+    assert cli.main(["unfold", "--dir", str(run), "--wavecar",
+                     os.path.join(str(run), "WAVECAR"),
+                     "--outdir", str(fs)]) == 0
     grid = primitive_grid_points(gm.spec)
     a = np.load(str(fs / "A(k,E).npz"))["A"]
     worst = _full_group_deviation(prim, grid, a)
@@ -1289,8 +1246,9 @@ def test_unfold_no_symmetrize_leaves_the_spectrum_non_covariant(tmp_path):
     """--no-symmetrize 时不协变(证明上面的协变确实是**对称化**带来的)。"""
     run, prim, gm = _mos2_run(tmp_path)
     fs = tmp_path / "fs_raw"
-    assert cli.main(["unfold", "--dir", str(run), "--outdir", str(fs),
-                     "--no-symmetrize"]) == 0
+    assert cli.main(["unfold", "--dir", str(run), "--wavecar",
+                     os.path.join(str(run), "WAVECAR"),
+                     "--outdir", str(fs), "--no-symmetrize"]) == 0
     grid = primitive_grid_points(gm.spec)
     a = np.load(str(fs / "A(k,E).npz"))["A"]
     worst = _full_group_deviation(prim, grid, a)
@@ -1302,7 +1260,9 @@ def test_unfold_no_symmetrize_leaves_the_spectrum_non_covariant(tmp_path):
 def test_unfold_reports_the_full_point_group_size(tmp_path, capsys):
     """CLI 必须说清用的是**原胞完整点群**以及补回了几个被超胞破坏的操作。"""
     run, _prim, _gm = _mos2_run(tmp_path)
-    cli.main(["unfold", "--dir", str(run), "--outdir", str(tmp_path / "fs")])
+    cli.main(["unfold", "--dir", str(run), "--wavecar",
+              os.path.join(str(run), "WAVECAR"),
+              "--outdir", str(tmp_path / "fs")])
     out = capsys.readouterr().out
     assert "原胞完整点群" in out
     assert "12 个操作" in out
@@ -1346,7 +1306,9 @@ def test_symprec_option_defaults_to_1e_5_and_is_passed_through():
     symprec=1e-4 -> 12 个(P-6m2 = D3h) => 对称化必须能用更松的容差。
     """
     parser = cli.build_parser()
-    assert parser.parse_args(["unfold", "--dir", "x"]).symprec == 1e-5
+    # unfold 的 --wavecar 是 argparse 层面的 required
+    assert parser.parse_args(
+        ["unfold", "--dir", "x", "--wavecar", "w"]).symprec == 1e-5
     assert parser.parse_args(
         ["band", "--dir", "x", "--symprec", "1e-4"]).symprec == 1e-4
 
@@ -1364,12 +1326,33 @@ def test_band_e_ref_flag_defaults_to_abs_and_accepts_ef():
     assert parser.parse_args(["band", "--dir", "x", "--e-ref", "ef"]).e_ref == "ef"
 
 
-def _synthetic_npz_with_orbitals(path, n=12):
-    """造一个最小的 A(k,E).npz(含 band_orb), 用于测 fs 子命令的轨道成分路径。
+def test_wavecar_is_required_for_unfold_and_for_band_stage_two(tmp_path, capsys):
+    """--wavecar 是平面波路线的唯一权重来源。
+
+    * ``unfold``: argparse 层面 required(缺了直接 SystemExit);
+    * ``band``: 阶段 1 不需要它, 阶段 2 缺了必须在运行期报错并说清。
+    """
+    parser = cli.build_parser()
+    with pytest.raises(SystemExit):
+        parser.parse_args(["unfold", "--dir", "x"])
+    # band 阶段 2: --dir 指向的目录连 KPATH.in 都没有 -- 先报 KPATH; 给一个
+    # 只有 KPATH.in 的目录, 才能走到 --wavecar 的运行期检查
+    run = tmp_path / "run"
+    run.mkdir()
+    (run / "KPATH.in").write_text("K-Path Generated by VASPKIT.\n", encoding="utf-8")
+    rc = cli.main(["band", "--dir", str(run)])
+    assert rc != 0
+    err = capsys.readouterr().err
+    assert "阶段 2 需要 --wavecar" in err
+    assert "Traceback" not in err
+
+
+def _synthetic_npz(path, n=12):
+    """造一个最小的 A(k,E).npz, 用于测 fs 子命令的诊断路径。
 
     布局必须与真的 npz 一致(见 unfoldfs/fsout.write_spectral_npz):
-      band_e / band_w / valid / band_orb : (n_points, n_band[, norb])
-      A                                  : (n_points, n_E)
+      band_e / band_w / valid : (n_points, n_band)
+      A                       : (n_points, n_E)
 
     ⚠ 倒格矢用**真原胞**的(点群操作就作用在它的分数坐标里), 且带能只依赖
     **笛卡尔半径**(点群不变量)—— 否则脊顶场不满足点群对称, 轨道平均会把它
@@ -1398,37 +1381,17 @@ def _synthetic_npz_with_orbitals(path, n=12):
     valid = np.ones((n * n, n_band), dtype=bool)
     d = e_grid[None, :] - band_e[:, :, None]
     a = np.einsum("pb,pbe->pe", band_w, np.exp(-d * d / (2 * sigma * sigma)))
-    norb = 4
-    band_orb = np.zeros((n * n, n_band, norb))
-    band_orb[:, 0, 2] = 2.0             # 过 E_F 的那条带集中在第 3 个轨道
-    band_orb[:, 1, 0] = 1.0
-    band_orb[:, 2, 1] = 1.0
     np.savez_compressed(
         path, A=a, e_grid=e_grid, k_cart=k_cart, k_frac=k_frac,
         band_e=band_e, band_w=band_w, valid=valid, ef=e_f, vbm=-0.5, cbm=0.5,
-        sigma=sigma, k_units=np.array("2pi/Angstrom"), e_units=np.array("eV"),
-        band_orb=band_orb,
-        orb_labels=np.array(["s", "py", "pz", "dxy"]))
+        sigma=sigma, k_units=np.array("2pi/Angstrom"), e_units=np.array("eV"))
     return path
-
-
-def test_fs_command_reports_the_orbital_composition(tmp_path, capsys):
-    """fs 子命令: 从含 band_orb 的 npz 报出费米面上的轨道成分。"""
-    import numpy as np
-    npz = _synthetic_npz_with_orbitals(tmp_path / "A(k,E).npz")
-    rc = cli.main(["fs", "--npz", str(npz),
-                   "--prim", str(FIXTURE_PRIMCELL),
-                   "--orbitals", "--no-covariance"])
-    assert rc == 0
-    out = capsys.readouterr().out
-    assert "轨道成分" in out
-    assert "pz" in out          # 主峰那条带集中在 pz
 
 
 def test_fs_command_reports_the_covariance_diagnostic(tmp_path, capsys):
     """fs 子命令: 报未对称化与对称化后的 δ(R)。"""
     import numpy as np
-    npz = _synthetic_npz_with_orbitals(tmp_path / "A(k,E).npz")
+    npz = _synthetic_npz(tmp_path / "A(k,E).npz")
     rc = cli.main(["fs", "--npz", str(npz), "--prim", str(FIXTURE_PRIMCELL)])
     assert rc == 0
     out = capsys.readouterr().out

@@ -1,5 +1,5 @@
 #!/bin/bash
-# 论文图(PRB 版式)一键生成: 6 张图 -> paper/figs/*.pdf
+# 论文图(PRB 版式)一键生成: 6 张图 -> paper_orbital_old/figs/*.pdf
 #
 # 口径与版式:
 #   * 画布 7.0 in 宽 = PRB 全栏 \linewidth ⇒ 图里的字号就是印刷磅值;
@@ -15,11 +15,11 @@
 #              nbse2/full_scsqrt3.dat  nbse2/prim.npz  nbse2/sc3x1x1.npz
 #              nbse2/scsqrt3.npz
 #
-# 用法:  DATA=/path/to/data OUT=/path/to/paper/figs bash make_paper_figures.sh
+# 用法:  DATA=/path/to/data OUT=/path/to/paper_orbital_old/figs bash make_paper_figures.sh
 set -e
 HERE="$(cd "$(dirname "$0")" && pwd)"
 DATA="${DATA:-F:/tmp/tas2}"
-OUT="${OUT:-$HERE/../../paper/figs}"
+OUT="${OUT:-$HERE/../../paper_orbital_old/figs}"
 export PYTHONIOENCODING=utf-8
 mkdir -p "$OUT"
 cd "$DATA"
@@ -32,7 +32,7 @@ python "$HERE/paper_fig_bands.py" --ef -1.501119 \
   --prim-dat tas2_prim.dat --unfold tas2_full_sc.dat,tas2_full_scsqrt3.dat \
   --titles "$TAS_TITLE" --labels '$\Gamma$:0,M:1.078,K:1.700,$\Gamma$:2.945' \
   --out "$OUT/fig1_bands.pdf" --png "$OUT/fig1_bands.png" \
-  --e-min -4.2 --e-max 1.0 --sigma 0.05
+  --e-min -4.2 --e-max 1.0 --sigma 0.05 --absolute-window
 
 # ---------------------------------------------------------------- 图 2 脊顶
 python "$HERE/paper_fig_ridge.py" --npz nbse2/prim.npz --prim NbSe2_prim.vasp \
@@ -62,7 +62,7 @@ python "$HERE/paper_fig_verify.py" --prim PRIMCELL.vasp \
 
 # ---------------------------------------------------------------- 图 7 费米速度
 # 等值面(两壁) vs 脊顶: 能量偏移、面积抵消、v_F 散布。
-# 逐点数值与正文 §III.A 同源(见 paper/fact_sheet.md §2.13)。
+# 逐点数值与正文 §III.A 同源(见 paper_orbital_old/fact_sheet.md §2.13)。
 # ⚠ --npz-unf 要的是**同一材料**的超胞展开数据(与 --npz-prim 同体系,
 #   否则 (a)(b) 的倒格矢对不上)。这里用 1H-NbSe2 的原胞与 3x1x1 展开。
 python "$HERE/paper_fig_vf.py" --npz-prim nbse2/prim.npz \

@@ -58,9 +58,10 @@ nbse2/prim.npz  nbse2/sc3x1x1.npz  nbse2/scsqrt3.npz
    （反折叠超胞里同一带号在不同 k 上是不同副本，曲线会碎成竖条）。
 3. **颜色 = 过 E_F 那条带的谱权重 w(k)**（不是展宽后的 A(k,E_F)）。
    原胞面板权重处处相同 ⇒ 画**蓝线**（`--blue-panels 0`）；超胞用 jet 配色。
-4. **反折叠面板的曲线必须与原胞费米面 100% 重合** —— 反折叠只改权重、不改位置。
-   实测 1T-TaS₂ / 1H-NbSe₂ 的 3×1×1 与 √3×√3 都是 100.00%。
-   做不到 100% 就是判据或数据出了问题。
+4. **反折叠面板的曲线必须与原胞费米面重合** —— 反折叠只改权重、不改位置。
+   实测（@500，点到线段）：1T-TaS₂ 有 4.85% 的点超出 0.05 格的界（全在 neck 簇，
+   最大 0.0627 格），1H-NbSe₂ 全部点在 0.05 格内；按 1 个网格间距的界统计则
+   两者都是 100%。这两组数必须在同一个口径下引用。
 
 ## kz 切片（`plot_fs_kz.py` / `plot_fs.py --kz`）
 
@@ -133,10 +134,15 @@ unfoldfs unfold --dir <算例目录> --ef auto        # ⇒ A(k,E).npz 带 kz �
 | `paper_fig_vf3d.py` | 同上的**三维版**(PyVista; 参考 bands4vasp Fig.4 的画法; 单层体系里 FS 只是薄壳, 论文未采用) |
 | `paper_fig_velocity.py` | 图 7 的**数值**统计(与正文同源; 输出 JSON) |
 | `paper_fig_defect.py` | 图 9: 体相 1T-TaS2 **缺陷超胞** Ta9S16 的反折叠费米面(原胞蓝线 / 完美超胞 / 缺陷超胞, 后两者共用谱权重色标) |
-| `make_paper_figures.sh` | 一次出齐上面全部图 -> `paper/figs/*.pdf` |
+| `make_paper_figures.sh` | 一次出齐上面全部图 -> `paper_orbital_old/figs/*.pdf` |
+
+⚠ 上表是**轨道投影稿**(`paper_orbital_old/`)的图号。平面波稿
+(`paper_pw/main.tex`, 6 图)用 `make_paper_figures_pw.sh`, 图号不同:
+`fig2_covariance`=图 1、`fig1_bands`=图 2、`fig4_verify`=图 3、
+`fig5_ridge`=图 4、`fig6_velocity`=图 5、`fig7_cdw39`=图 6。
 
 ```bash
-DATA=/path/to/data OUT=/path/to/paper/figs bash scripts/figures/make_paper_figures.sh
+DATA=/path/to/data OUT=/path/to/paper_orbital_old/figs bash scripts/figures/make_paper_figures.sh
 ```
 
 ### 论文版式的三条硬规矩(`prb_style.py` 顶部有详细说明)

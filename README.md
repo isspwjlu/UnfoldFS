@@ -17,20 +17,22 @@ FermiSurfer** open directly.
   (arXiv: to be announced)
 * License: MIT (`LICENSE`)
 
-The package carries **two projection bases**, and the two papers in this
-repository exercise them separately:
-
-| route | projection | weights | where |
-|---|---|---|---|
-| **plane wave** | the plane-wave coefficients of `WAVECAR` | the strict Popescu–Zunger weights; exact, no atomic correspondence needed | `paper_pw/` |
-| **partial wave** | the partial-wave coefficients of `PROCAR` | orbital-resolved, but the basis is neither orthogonal nor complete | `paper/` |
-
-The plane-wave route is the one the tool was developed for: its weights
-satisfy a **completeness identity** (Σ_j w_j = 1 for every state), which
-makes the implementation testable without any reference calculation, and
-the reconstructed spectrum reproduces the spectral weight of a direct
-primitive-cell calculation to 0.2 %. See §2.2 and
+The package unfolds with the **plane-wave construction** of Popescu and
+Zunger: the projection is made on the plane-wave coefficients of `WAVECAR`,
+and the weights are the *strict* spectral weights — exact, orthogonal and
+complete, with no atomic correspondence needed. The weights satisfy a
+**completeness identity** (Σ_j w_j = 1 for every state), which makes the
+implementation testable without any reference calculation, and the
+reconstructed spectrum reproduces the spectral weight of a direct
+primitive-cell calculation to 0.5 %. See §2.2 and
 [`docs/algorithms.md`](docs/algorithms.md) §17.
+
+> An earlier version of this package also carried a *partial-wave* route
+> (the Bloch-character projection of `PROCAR`). It has been removed: the
+> partial-wave basis is neither orthogonal nor complete, so its weights are
+> not spectral weights, and the route needed a phase convention and a
+> replica average that introduce their own artefacts. The plane-wave route
+> is the only one this tool ships.
 
 The public version ships without the test data, the computed results and the
 manuscript; the tests that depend on them are skipped automatically. Reproducing
@@ -53,7 +55,7 @@ the module entry point is equivalent (`python -m unfoldfs.cli --help`).
 | numpy / scipy | ≥ 1.20 / ≥ 1.6 | periodic KD-tree for grid-point matching |
 | spglib | **≥ 2.0** | primitive-cell point group (the code uses the 2.x dict API) |
 | matplotlib | **optional** | only needed for the PNG of `unfoldfs band` (`pip install 'unfoldfs[plot]'`) |
-| VASP | 6.6.0 (tested) | only used to produce the inputs (`EIGENVAL` / `PROCAR` / `DOSCAR` / `WAVECAR`) |
+| VASP | 6.6.0 (tested) | only used to produce the inputs (`EIGENVAL` / `DOSCAR` / `WAVECAR`) |
 
 ## 2. The five subcommands
 
@@ -61,9 +63,10 @@ the module entry point is equivalent (`python -m unfoldfs.cli --help`).
 unfoldfs gen    --supercell POSCAR --primcell PRIMCELL.vasp --transmat TRANSMAT.in
                 [--resolution R] [--grid P1 P2 P3] [--grid-type {gamma,mp}]
                 [--outdir DIR] [--nbands N] [--encut E] [--kpar K]
-unfoldfs unfold --dir DIR [--ef {auto,vbm,doscar,value}] [--delta D] [--sigma S]
-                [--wavecar WAVECAR] [--min-dominance X]
-                [--strict-dominance] [--no-symmetrize] [--orbitals] [--outdir DIR]
+unfoldfs unfold --dir DIR --wavecar WAVECAR
+                [--ef {auto,vbm,doscar,value}] [--delta D] [--sigma S]
+                [--min-dominance X]
+                [--strict-dominance] [--no-symmetrize] [--outdir DIR]
 unfoldfs fs     --npz A(k,E).npz --prim PRIMCELL.vasp
                 [--mode {crest,spectral}] [--symprec S] [--verify OTHER.npz]
                 [--velocity] [--rays N] [--out OUT.npz]
@@ -76,17 +79,15 @@ unfoldfs info   --dir DIR [--grid-map GRID_MAP]
 * **`gen`** — builds the folded grid and a `KPOINTS` file (already deduplicated;
   **VASP 6.6.0 crashes on an explicit list that repeats a k-point**), plus
   `grid_map.npz` (needed by `unfold`) and `INCAR.suggested` (with `ISYM = 0` and
-  `LORBIT = 12`).
+  `LWAVE = .TRUE.`).
 * **`unfold`** — unfolds and writes the Fermi-surface files. `--ef auto` first
   decides whether the system is metallic: for a metal it takes the E_F from
-  DOSCAR, otherwise `VBM + delta`. `--wavecar WAVECAR` selects the
-  **plane-wave** route (§2.2); without it the partial-wave route is used.
+  DOSCAR, otherwise `VBM + delta`. `--wavecar WAVECAR` points at the
+  `WAVECAR` of the calculation (**required** — the weights are the plane-wave
+  spectral weights of §2.2, and the INCAR must carry `LWAVE = .TRUE.`).
   `--min-dominance X` lowers the single-G dominance gate, which is needed
   for states that are not eigenstates of the primitive translations (a
-  charge-density wave, a vacancy). `--orbitals` additionally computes the
-  **orbital-resolved** spectral weights (written to the npz as `band_orb`;
-  ⚠ the orbital weights do **not** sum to the total — there are cross terms —
-  so normalise by `band_orb / Σ_orb band_orb`; partial-wave route only).
+  charge-density wave, a vacancy).
 * **`fs`** — the *last step*: extract the Fermi surface from the spectral
   function, diagnose it, and check it. See §2.1.
 * **`band`** — unfolded bands along a k path, in two stages: read `KPATH.in` and
@@ -111,6 +112,10 @@ step where most of the silent errors live:
   — each of which prevents a specific artefact (a phantom loop where
   `A(k,E_F) = 0`). `--mode spectral` reproduces the customary isosurface, for
   comparison only.
+* **band offset** — on the extracted curves, the command reports the offset
+  `|E_b − E_F|` of the band nearest `E_F` (median and 90th percentile). It is
+  a few meV on the crest and ~0.07 eV on the customary isosurface, which is
+  the quantitative statement of the crest-versus-flank difference.
 * **covariance diagnostic** — reports the relative dispersion δ(R) of
   `A(k,E_F)` under the twelve primitive point-group operations. δ ≫ 0 means
   the unfolded weights are not symmetric (see §6 and the paper). The command
@@ -119,9 +124,14 @@ step where most of the silent errors live:
   of the DFT numerics alone. Comparing the two separates "the structure
   breaks the symmetry" (δ ≈ floor) from "the projection introduces the
   artefact" (δ ≫ floor) — only the excess is the unfolding's error.
-  On the plane-wave route the excess is at the level of the floor
-  (2 × 10⁻⁵ against a floor of 6.7 × 10⁻⁵ for the 3×1×1 supercell of
-  1T-TaS₂).
+  On the plane-wave route (ENCUT = 500 eV) the excess is at the level of the
+  floor for the 3×1×1 supercell of 1H-NbSe₂ (5.1 × 10⁻⁴ against a floor of
+  5.2 × 10⁻⁴). For 1T-TaS₂ it is localized: 2 × 10⁻² for the 3×1×1 supercell,
+  from two grid points around a nearly degenerate pair 0.167 eV above E_F
+  (floor 1.0 × 10⁻⁵), and 9.6 × 10⁻² for the √3×√3 supercell, where the
+  supercell states are shared between two candidate momenta on 0.52% of the
+  Fermi surface. The operations that the supercell breaks give δ ~ 10⁻¹ in
+  every case; that is a property of the supercell, not of the unfolding.
 * **verification protocol** — `--verify DIRECT.npz` compares the unfolded Fermi
   surface with a direct primitive-cell calculation: the fraction of the curve
   that coincides, plus the median/max point-to-segment distance in units of the
@@ -133,18 +143,14 @@ step where most of the silent errors live:
 
 Run any command with `--help` for the full parameter list.
 
-### 2.2 The two projection bases
+### 2.2 The plane-wave construction
 
 The unfolding assigns a supercell state to a primitive momentum by
-projecting it, and the projection can be carried out in two bases.
-
-**Plane wave** (`--wavecar WAVECAR`, the default recommendation). The
-projection is made on the plane waves of the supercell, which form an
-orthonormal and complete basis, and the weight of a candidate momentum
+projecting it on the plane waves of the supercell, which form an
+orthonormal and complete basis; the weight of a candidate momentum
 is the square of the state's projection onto the primitive Bloch states:
 the strict construction of Popescu and Zunger (PRB **85**, 085201 (2012)).
-Three things follow, and they are what the plane-wave route was built
-for:
+Three things follow:
 
 * the weights of **all** candidate momenta are available at once, so they
   satisfy the **completeness identity** Σ_j w_j = 1 for every state —
@@ -159,11 +165,10 @@ for:
   outside the cutoff sphere; on the 3×1×1 supercell of 1T-TaS₂ about
   **26 %** of the candidates are affected that way.)
 
-**Partial wave** (no `--wavecar`). The projection is built from the
-partial-wave coefficients of `PROCAR` and is resolved per orbital, so
-the weights are orbital-resolved. The basis is neither orthogonal nor
-complete, so the weights are not exact spectral weights; they are
-comparable within one calculation only. See §6.
+The route does **not** deliver orbital-resolved weights: the plane-wave
+basis carries no atomic character. Obtaining orbital resolution from plane
+waves requires a stricter, atom-centred projection (Quan et al., PRB **113**
+(2026)), which this tool does not implement.
 
 ### One default behaviour of `unfold`
 
@@ -188,23 +193,16 @@ symmetry-related points simply do not have the same set of bands.
 unfoldfs gen --supercell POSCAR --primcell PRIMCELL.vasp \
               --transmat TRANSMAT.in --grid 6 6 1 --outdir run/
 
-# ② run VASP (ISYM = 0 and LORBIT = 12 from INCAR.suggested must be kept;
-#              the plane-wave route also needs LWAVE = .TRUE.)
+# ② run VASP (ISYM = 0 and LWAVE = .TRUE. from INCAR.suggested must be kept)
 cp run/INCAR.suggested run/INCAR
 cp POTCAR run/POTCAR
 cd run && mpirun -np 8 vasp_std
 
-# ③ unfold (add --wavecar run/WAVECAR for the plane-wave route)
-unfoldfs unfold --dir run/ --outdir fs/ --ef vbm
+# ③ unfold (--wavecar is required: the weights come from the plane-wave
+#    coefficients, so the INCAR must carry LWAVE = .TRUE.)
+unfoldfs unfold --dir run/ --wavecar run/WAVECAR --outdir fs/ --ef vbm
 
 # ④ open the Fermi surface
-```
-
-The plane-wave route needs the plane-wave coefficients, so the INCAR must
-carry `LWAVE = .TRUE.` and the file `WAVECAR` must be kept:
-
-```bash
-unfoldfs unfold --dir run/ --wavecar run/WAVECAR --outdir fs/ --ef vbm
 ```
 
 `WAVECAR` is large — 11 GB for the 3×1×1 supercell of 1T-TaS₂ on a
@@ -258,12 +256,10 @@ plotting script works on them unchanged.
 | Symptom | What to do |
 |---|---|
 | `error: VASP computed N k-points != grid_map records M` | `ISYM ≠ 0` in the INCAR makes VASP reduce the explicit k list to the IBZ ⇒ keep **`ISYM = 0`** |
-| No phase block in PROCAR | `LORBIT = 11` does not write phases ⇒ keep **`LORBIT = 12`** |
 | `warning: NBANDS may be too small` | check `NELECT` in OUTCAR and override with `gen --nbands N` |
 | `error: Error reading KPOINTS file` | `ISMEAR ≤ -4` (tetrahedron method) expects VASP to build the grid itself ⇒ use `ISMEAR = 1` + `SIGMA = 0.2` |
 | `error: single-G dominance 0.49 < 0.5` | the grid is too coarse, the supercell BZ is undersampled ⇒ refine the grid |
 | `error: the selected E_F lies inside the gap …` | wrong E_F for a semiconductor ⇒ use `--ef vbm` or `--ef <value>` |
-| ⚠ **a wrong phase convention deforms the whole Fermi surface** (not merely "not reproducible") | the convention is fixed by `s1` (physically unique) plus `s2` (picked by single-G concentration); when the degeneracy warning fires, **do not trust the Fermi-surface shape** of that run ⇒ refine the grid |
 | `error: WAVECAR 不存在` | the plane-wave route needs `LWAVE = .TRUE.` in the INCAR and the file kept next to the calculation |
 | the plane-wave weights do not sum to 1 | the candidate set is built by equivalence class, so this cannot happen; if the identity fails, the reconstruction of the plane-wave basis is wrong (see `docs/algorithms.md` §17) |
 
@@ -280,33 +276,24 @@ plotting script works on them unchanged.
    (as a volume), so isosurfacing it gives the flanks too. Draw the Fermi
    surface from `FS.bxsf` / `band.N` (per-band energies ⇒ E = E_F contour),
    or better use `unfoldfs fs`, which extracts the crest directly (§2.1).
-5. The weights in `WEIGHT.grd` are **Bloch-character G-resolved weights**, not the
-   WAVECAR plane-wave expansion |c(k)|² of vaspkit 282; the physics differs and
-   the numbers are not comparable.
+5. The weights in `WEIGHT.grd` are the **strict spectral weights of the
+   unfolding** (Σ_g |C(g+k'−K)|² per candidate), not the per-primitive-band
+   |c(k)|² of vaspkit 282; the physics differs and the numbers are not
+   comparable.
 6. **The plane-wave route requires `WAVECAR`**, which VASP writes only when
    `LWAVE = .TRUE.` and which is large (11 GB for the 3×1×1 supercell of
    1T-TaS₂ on a 96 × 96 mesh). A calculation made without it cannot be
    unfolded by this route afterwards. The route also does not deliver
    orbital-resolved weights: obtaining them from plane waves requires a
    stricter, atom-centred projection (Quan et al., PRB **113** (2026)).
-7. **The partial-wave route** (the default, without `--wavecar`) evaluates the
-   projection from the **partial-wave coefficients of the PROCAR file**,
-   which are neither orthogonal nor complete. The weights are therefore
-   **not exact spectral weights** and are only comparable within a single
-   calculation.
-   The covariance defect of §2.1 has two parts, separated by a per-operation
-   test: operations that do not preserve the supercell lattice break the
-   folding itself (this happens in any unfolding method), while operations
-   that *do* preserve it still give δ(R) ≈ 0.74, because the replica average
-   is taken over a single representative atom and is not equivariant under a
-   permutation of the atoms of the supercell. The second part is specific to
-   this implementation, and it is isolated completely by the √3×√3 supercell
-   of 1T-TaS₂, whose space group is that of the primitive cell: all twelve
-   primitive operations leave its lattice invariant, so the folding is
-   equivariant for each of them, and the dispersion still reaches δ(R) = 0.99.
-   On the plane-wave route this second part is absent — the weights are the
-   strict ones — and the residual asymmetry is confined to the 0.26 % of the
-   mesh points where a state is shared between two candidate momenta.
+7. **A covariance residual remains on the plane-wave route.** Operations
+   that do not preserve the supercell lattice break the folding itself
+   (this happens in any unfolding method); on the mesh points where a
+   supercell state is shared between two candidate momenta (0.26 % of the
+   mesh for the √3×√3 supercell of 1T-TaS₂) the discrete assignment of a
+   state to a candidate is not equivariant, which leaves a localised
+   asymmetry that the point-group orbit averaging then removes from
+   `A(k,E)`. See [`docs/algorithms.md`](docs/algorithms.md) §15 and §17.
 
 The complete list and all measured numbers → [`docs/algorithms.md`](docs/algorithms.md) §14.
 
@@ -334,10 +321,10 @@ export WORKDIR=/path/to/work TOOLSDIR=/path/to/tools PPDIR=/path/to/pp
 unfoldfs/            the tool itself (the installable UnfoldFS package)
   geometry.py        structure parsing / transform-convention detection / candidate G / common symmetry set
   grid.py            uniform grid / symmetric orbit decomposition / k-point dedup / KPOINTS writer
-  vaspio.py          EIGENVAL / DOSCAR / PROCAR (LORBIT=12) parsing
+  vaspio.py          EIGENVAL / DOSCAR parsing
   wfc.py             WAVECAR reader + reconstruction of the plane-wave basis (FFT grid / ordering)
   pwunfold.py        the plane-wave (Popescu–Zunger) unfolding: equivalence classes, weights, completeness identity
-  unfold.py          Bloch-character projection unfolding / replica phase restoration and averaging / candidate recombination
+  unfold.py          the unfolding driver: per-k candidate G / k matching / dominance gates / candidate recombination
   expand.py          symmetric expansion onto a uniform grid / spectral function A(k,E)
   fs.py              the Fermi surface: crest field, the three gates, covariance diagnostic, verification, velocity
   fsout.py           FS.cube / FS.bxsf / band.N / A(k,E).npz writer

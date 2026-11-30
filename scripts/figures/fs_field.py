@@ -2,18 +2,18 @@
 
 为什么不用"把费米面按谱权重着色"(旧画法, ``paper_fig_fs.py``):
 
-* 在**平面波严格权重**下, 一个展开态几乎完全属于**唯一一个**候选动量
-  (完备性恒等式 Σ_j w_j = 1), 于是"费米面上那条带"的权重几乎是常数
-  (1T-TaS2: 0.86; 1H-NbSe2: 0.94) ⇒ 色标上三个面板**颜色几乎一样**,
-  读者看不出差别, 只看到"整条线一个颜色"。
+* 在**平面波严格权重**下, 绝大多数展开态几乎完全属于**唯一一个**候选动量
+  (完备性恒等式 Σ_j w_j = 1), 于是"费米面上那条带"的权重几乎处处接近 1
+  (1T-TaS2 3×1×1 的中位 0.9947; 1H-NbSe2 3×1×1 的中位 1.0000) ⇒ 色标上
+  三个面板**颜色几乎一样**, 读者看不出差别, 只看到"整条线一个颜色"。
 * 直接计算的费米面与反折叠的费米面用**两套编码**(蓝线 vs 权重色)画在
   同一张图上时, 形状明明逐点相同, 看上去却像两条不同的曲线。
 
 "场"画法把两件事都解决了:
 
 * **颜色 = A(k, E_F)(绝对值, 共享色标)**: 亮度直接就是该动量在费米能级上
-  携带的谱权重。直接计算的脊高 1.0, 反折叠的脊高 0.86 (TaS2) —— 差别
-  看得见, 而且三个面板是**同一个量**, 可以直接比。
+  携带的谱权重。直接计算的脊高 1.0, 反折叠的脊高略低(1T-TaS2 3×1×1 的
+  中位 0.9947) —— 差别属于同一个量, 三个面板可以直接比。
 * **费米面用亮线描出**: 亮线是"脊顶"(E_b = E_F), 背景是"脊"
   (高斯宽度 ∝ σ/|∇E|) ⇒ 一眼能看出两者不是同一条线, 也正好呼应
   论文里"脊顶 vs 等值面"的论点。
@@ -57,10 +57,17 @@ def pad_field(field, fx, fy, pad=1):
             np.arange(-pad * n2, (pad + 1) * n2) / n2)
 
 
-def ef_field(npz_path, kz=None, pad=1):
+def ef_field(npz_path, kz=None, pad=1, ops=None):
     """A(k, E_F) 的二维场 + 分数坐标轴(**周期延拓**)。
 
     返回 (field, fx, fy, e_f); field 的行列是 (n1, n2)。
+
+    ``ops``: 给了就先把 A 按这组**原胞点群旋转**做轨道平均(与费米面线同口径)。
+    ⚠ 1H-NbSe₂ 的原胞结构在默认 `--symprec 1e-5` 下 spglib 只认出 4 个操作
+      (而非 12 个), npz 里的 A 因此只按 4 个操作对称化 ⇒ 背景会呈二重,
+      而费米面线用 `paper_fig_fs_field` 的 1e-4 点群(12 个) ⇒ 两者不同口径。
+      出图时把背景也按 12 个操作平均, 背景与线才一致(直算面板本来就六重,
+      再平均是恒等操作)。
 
     ⚠ 必须延拓: 分数坐标网格只覆盖 [0,1)², 换成笛卡尔坐标后只占倒格胞的
       一个平行四边形 —— 而第一布里渊区在倒格胞**中间**, 不延拓的话背景场
@@ -70,6 +77,8 @@ def ef_field(npz_path, kz=None, pad=1):
     d = P.load(npz_path, kz)
     i_ef = int(np.argmin(np.abs(d["e_grid"] - d["e_f"])))
     f = d["a"][:, :, i_ef]
+    if ops is not None:
+        f = P.symmetrize(f, ops, d["n1"], d["n2"])
     f, fx, fy = pad_field(f, d["fx"], d["fy"], pad)
     return f, fx, fy, d["e_f"]
 
@@ -167,7 +176,7 @@ def draw_field_panel(ax, field, fx, fy, b2d, segs, hexv, lims, norm,
                      cmap="turbo", lw=1.5, fs_color=COLOR_FS,
                      ref_segs=None, ref_color=COLOR_REF, ref_lw=3.0,
                      rasterized=True, clip_bz=True, seg_vals=None,
-                     line_norm=None, line_cmap=None):
+                     line_norm=None, line_cmap=None, fs_dashed=False):
     """画一个"背景场 + 费米面"的面板。
 
     ``seg_vals``: 每段费米面中点处的 A(k,E_F) —— 给定则**按它给线着色**。
@@ -187,24 +196,35 @@ def draw_field_panel(ax, field, fx, fy, b2d, segs, hexv, lims, norm,
     if clip_bz:
         im.set_clip_path(bz_patch)
     if ref_segs is not None and len(ref_segs):
-        # ⚠ 参考线画成**虚线**: 两条线逐点重合(中位分离 10⁻⁴ 个网格间距),
-        #   实线会被完全盖住, 读者会以为只画了一条; 虚线的缺口把主线切成
-        #   一节一节 ⇒ 一眼看出"上面压着一条别的线"。
-        ax.add_collection(LineCollection(ref_segs, colors=ref_color,
-                                         linewidths=ref_lw, alpha=0.95,
-                                         linestyles=(0, (3.0, 2.2)),
-                                         zorder=2))
+        # ⚠ 参考线画成**粗淡蓝实线**, 而费米面画成**细亮青虚线**:
+        #   两条线逐点重合(实测分离 0~0.0017 (2π/Å), 中位 0 个网格间距),
+        #   若两者都是实线, 后者会把前者完全盖住 ⇒ 读者以为只画了一条,
+        #   看不到\"展开的费米面压在直算的费米面上\"这个事实。
+        #   费米面改成虚线后, 虚线的**缺口**露出下面的粗淡蓝参考线 ⇒ 两条线都在, 且\"它们重合\"一眼可见。
+        rc = LineCollection(ref_segs, colors=ref_color,
+                            linewidths=ref_lw, alpha=0.95,
+                            zorder=2)
+        rc.set_clip_path(bz_patch)
+        ax.add_collection(rc)
     if len(segs):
+        style = {}
+        if fs_dashed:
+            # 虚线: 缺口露出下面的粗淡蓝参考线 ⇒ 两条线都在, 且"重合"可见
+            style["linestyles"] = (0, (2.2, 2.2))
         if seg_vals is not None:
             lc = LineCollection(segs,
                                 cmap=(line_cmap if line_cmap is not None
                                       else cmap),
                                 norm=(line_norm if line_norm is not None
                                       else norm),
-                                linewidths=lw, zorder=3)
+                                linewidths=lw, zorder=3, **style)
             lc.set_array(np.asarray(seg_vals, dtype=float))
         else:
-            lc = LineCollection(segs, colors=fs_color, linewidths=lw, zorder=3)
+            lc = LineCollection(segs, colors=fs_color, linewidths=lw,
+                                zorder=3, **style)
+        # 曲线也要裁进 BZ: 协变插值在周期边界外会渗出短弧(实测 √3×√3
+        # 面板右上角), 背景场裁了线不裁就会露出\"跑到 BZ 外\"的假费米面。
+        lc.set_clip_path(bz_patch)
         ax.add_collection(lc)
     ax.set_aspect("equal")
     ax.set_xlim(*lims[0])

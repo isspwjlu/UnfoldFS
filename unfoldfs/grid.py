@@ -2,7 +2,8 @@
 
 约定(与 geometry.py 一致):
   * 网格点用**原胞**分数坐标(行向量写法), 超胞坐标由 Transform.super_from_prim 给出;
-  * 对称操作作用于原胞分数坐标 k -> k @ R^T + t (spglib 是列向量约定);
+  * 对称操作作用于原胞分数坐标 k -> k @ R^-1 (spglib 是列向量约定;
+    实空间平移不改变约化 k, 不加到 k 上);
   * 轨道大小按**去重后的格点数**计 —— 不同操作可能落到同一格点;
   * spglib 的平移代表元带 ~3e-8 数值残差(硬化只吸附接近 0/1 的分量),
     故一切"点是否落在网格上"的判断都用**容差比较**, 不使用
@@ -175,7 +176,7 @@ def filter_ops_by_grid_detailed(ops: SymmetryOps, grid: np.ndarray,
             keep_t.append(ops.translations[i])
         else:
             dropped.append((ops.rotations[i], ops.translations[i],
-                            "该操作不把当前网格映射到自身(平移没落在网格上)"))
+                            "该操作不把当前网格映射到自身(旋转把格点映到网格之外)"))
     if not keep_r:
         raise ValueError("没有操作保持该网格不变, 请调整网格点数/类型")
     return SymmetryOps(np.array(keep_r), np.array(keep_t)), dropped
@@ -183,7 +184,7 @@ def filter_ops_by_grid_detailed(ops: SymmetryOps, grid: np.ndarray,
 
 def filter_ops_by_grid(ops: SymmetryOps, grid: np.ndarray,
                        tol: Optional[float] = None) -> SymmetryOps:
-    """只保留把网格映射到自身的操作(平移也必须落在网格上)。"""
+    """只保留把网格映射到自身的操作(只看旋转; 实空间平移不改变约化 k)。"""
     kept, _dropped = filter_ops_by_grid_detailed(ops, grid, tol=tol)
     return kept
 
@@ -294,7 +295,10 @@ class GridMap:
     multiplicity: np.ndarray    # (n_ir,) 每个 IR 点的轨道重数
     k_super: np.ndarray         # (n_k,3) **去重后**要计算的超胞 k(分数坐标)
     ir_to_k: np.ndarray         # (n_ir,) IR 点 -> k_super 索引
-    k_to_ir: np.ndarray         # (n_k,)  k_super 索引 -> 首个映射到它的 IR 点
+    k_to_ir: np.ndarray         # (n_k,)  k_super 索引 -> 首个映射到它的 IR 点;
+                                # ⚠ 可能含 -1: 折叠是群*协变*而非不变, 不是每个
+                                # 超胞 k 都有 IR 代表点映到它(见
+                                # tests/test_grid.py::test_ir_to_k_and_k_to_ir_are_consistent)
     full_to_ir: np.ndarray      # (n_points,) 满网格点 -> IR 索引
     full_to_k: np.ndarray       # (n_points,) 满网格点 -> k_super 索引
     rot_of_full: np.ndarray     # (n_points,) 满网格点 -> 操作索引(-1 = 不动)

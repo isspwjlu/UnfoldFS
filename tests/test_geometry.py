@@ -2,19 +2,19 @@ import numpy as np
 import pytest
 
 from unfoldfs.geometry import (
-    Structure, read_poscar, reciprocal, read_transmat,
+    Structure, SymmetryOps, read_poscar, reciprocal, read_transmat,
     resolve_transform, matrix_denominator_lcm, candidate_g_vectors,
     common_symmetry_ops, periodic_delta, primitive_symmetry_ops,
 )
 from tests.conftest import (
     DATA_DIR, FIXTURE_POSCAR, FIXTURE_PRIMCELL, FIXTURE_TRANSMAT,
-    FIXTURE_EIGENVAL, FIXTURE_DOSCAR, FIXTURE_PROCAR,
+    FIXTURE_EIGENVAL, FIXTURE_DOSCAR,
 )
 
 
 @pytest.mark.parametrize("path", [FIXTURE_POSCAR, FIXTURE_PRIMCELL,
                                   FIXTURE_TRANSMAT, FIXTURE_EIGENVAL,
-                                  FIXTURE_DOSCAR, FIXTURE_PROCAR,
+                                  FIXTURE_DOSCAR,
                                   DATA_DIR / "INCAR"])
 def test_fixture_is_present(path):
     assert path.is_file() and path.stat().st_size > 0
@@ -28,6 +28,43 @@ def test_read_poscar_sc():
     # 超胞第一条晶格矢量 = 3 × 原胞第一条
     prim = read_poscar(str(FIXTURE_PRIMCELL))
     assert np.allclose(sc.lattice[0], 3.0 * prim.lattice[0])
+
+
+def _write_synthetic_poscar(tmp_path, scale, coord_mode, coords,
+                            selective=False):
+    lines = ["synthetic", f"{scale}",
+             "1.0 0.0 0.0", "0.0 1.0 0.0", "0.0 0.0 1.0",
+             "Si", "1"]
+    if selective:
+        lines.append("Selective dynamics")
+    lines += [coord_mode, coords]
+    path = tmp_path / "POSCAR"
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path
+
+
+def test_read_poscar_scales_cartesian_coordinates(tmp_path):
+    """scale 同时作用于基矢与笛卡尔坐标: (0.5,0,0)×2 = 1 Å ⇒ 分数 0.5。"""
+    path = _write_synthetic_poscar(tmp_path, 2.0, "Cartesian", "0.5 0.0 0.0")
+    st = read_poscar(str(path))
+    assert np.allclose(st.lattice[0], [2.0, 0.0, 0.0])
+    # 物理坐标 = 0.5×2 = 1 Å; 晶胞边长 2 Å ⇒ 分数 0.5(旧实现错给 0.25)
+    assert np.allclose(st.positions[0], [0.5, 0.0, 0.0])
+
+
+def test_read_poscar_handles_selective_dynamics_with_cartesian(tmp_path):
+    """Selective dynamics 之后才是坐标模式行; 不能仍按第 8 行判断。"""
+    path = _write_synthetic_poscar(tmp_path, 1.0, "Cartesian",
+                                   "0.5 0.0 0.0  T T T", selective=True)
+    st = read_poscar(str(path))
+    assert np.allclose(st.positions[0], [0.5, 0.0, 0.0])
+
+
+def test_read_poscar_negative_scale_is_the_cell_volume(tmp_path):
+    """负的 scale = 目标体积: 体积 1 的立方胞写 -8 ⇒ 边长 2。"""
+    path = _write_synthetic_poscar(tmp_path, -8.0, "Direct", "0.0 0.0 0.0")
+    st = read_poscar(str(path))
+    assert np.allclose(st.lattice, 2.0 * np.eye(3))
 
 
 def test_reciprocal_is_inverse_transpose():
@@ -211,6 +248,18 @@ def test_common_symmetry_ops_apply_is_invertible():
                 break
         else:
             raise AssertionError(f"操作 {i} 在集合内没有逆元")
+
+
+def test_apply_ignores_the_real_space_translation():
+    """空间群 {R|t} 对 Bloch k 只作用 R; 实空间平移 t 只贡献相位。
+
+    把 t 加到 k 上会在 1H-NbSe₂ 这类原点偏离/非简单空间群的结构上丢掉
+    一半操作(实测 12 个只剩 6 个, 背景退化成二重)。
+    """
+    ops = SymmetryOps(rotations=np.eye(3, dtype=int)[None],
+                      translations=np.array([[0.13, 0.27, 0.5]]))
+    k = np.array([[0.21, 0.37, 0.42]])
+    assert np.allclose(ops.apply(k, 0), k)
 
 
 def test_common_symmetry_ops_apply_follows_group_composition():

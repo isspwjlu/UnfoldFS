@@ -48,7 +48,7 @@ python scripts/analysis/supercell_convergence.py \
 
 ## 实测结果（1T-TaS₂，2026-11-23）
 
-见 `paper/fact_sheet.md` §2.3b。要点：**24×24 → 48×48 时 Pearson 0.720 → 0.989，
+见 `paper_orbital_old/fact_sheet.md` §2.3b。要点：**24×24 → 48×48 时 Pearson 0.720 → 0.989，
 96×96 饱和** ⇒ 展开本身没有引入可测量的误差；饱和值 0.989 才是 3×1×1 超胞的
 有限尺寸效应。同面积但各向同性的 √3×√3 超胞只有 0.156 ⇒ 有限尺寸效应的大小
 强烈依赖超胞形状。
@@ -82,7 +82,7 @@ CDW 超胞是 $Par{3}$、原胞是 $Par{3}m1$ ⇒ **CDW 态自己就破坏了�
 （被 CDW 破坏的那 6 个操作上 $\deltapprox1$ 是**态的性质**，另外 6 个才反映
 展开方法自身的缺陷）。
 
-**实测结果**：见 `paper/fact_sheet.md` §1.4b / §1.4c；论文 §II.B 与 §VI.C 引用这些数。
+**实测结果**：见 `paper_orbital_old/fact_sheet.md` §1.4b / §1.4c；论文 §II.B 与 §VI.C 引用这些数。
 
 ### CDW 对照（pristine vs CDW，同超胞同赝势同网格）
 

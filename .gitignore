@@ -34,6 +34,12 @@ rsh.py
 # 平面波路线论文稿件(本地保留, 不公开)
 paper_pw/
 
+# 旧轨道投影路线论文稿件(已归档, 本地保留, 不公开)
+paper_orbital_old/
+
+# Claude Code 本地配置与独立工作树(本机专用, 不公开)
+.claude/
+
 # 本机临时文件 / 文献缓存
 .tmp_*.py
 .refcache/

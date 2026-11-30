@@ -22,15 +22,18 @@ import matplotlib.pyplot as plt
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import prb_style as S
 import plot_fs as P
+import fs_field as FF
 
-from unfoldfs.geometry import read_poscar, rotation_inverse
+from matplotlib.patches import Polygon
+from unfoldfs.geometry import (primitive_symmetry_ops, read_poscar, reciprocal)
 
 Z = {"Ta": 73, "S": 16, "Nb": 41, "Se": 34, "Mo": 42, "V": 23}
 
 # 图内固定文字(en = 原样, zh = 中文)。高对称点、公式与 δ(R) 符号保持不变。
 LBL = {
-    "unfolded": {"en": r"(a) unfolded $A(\mathbf{k},E_F)$",
-                 "zh": r"(a) 展开后的$A(\mathbf{k},E_F)$"},
+    # 单面板图不带面板号(冗余; 图注也不引用 (a))
+    "unfolded": {"en": r"unfolded $A(\mathbf{k},E_F)$",
+                 "zh": r"展开后的$A(\mathbf{k},E_F)$"},
     "k1":       {"en": r"$k_1$ (frac.)", "zh": "$k_1$（分数坐标）"},
     "k2":       {"en": r"$k_2$ (frac.)", "zh": "$k_2$（分数坐标）"},
     "floor":    {"en": r"floor: direct primitive-cell calculation, "
@@ -44,19 +47,12 @@ LBL = {
 }
 
 
-def image_of(field, r):
-    """A(Rk) 的像: |A(k) - A(Rk)|。"""
-    n1, n2 = field.shape
-    idx = np.arange(n1 * n2)
-    frac = np.stack([(idx // n2) / n1, (idx % n2) / n2,
-                     np.zeros_like(idx, float)], 1)
-    f2 = frac @ rotation_inverse(r)
-    i2 = np.rint(f2[:, 0] * n1).astype(int) % n1
-    j2 = np.rint(f2[:, 1] * n2).astype(int) % n2
-    return np.abs(field.ravel() - field.ravel()[i2 * n2 + j2]).reshape(n1, n2)
-
-
 def per_op_delta(field, ops):
+    """逐操作的 δ(R) = max_k |A(k) − A(Rk)| / max_k A(k)。
+
+    ⚠ 操作按 ``k @ R^-1`` 作用(``SymmetryOps.apply``): 实空间平移不改变
+      约化 k, 不能加到 k 上(1H-NbSe₂ 会因此丢掉一半操作)。
+    """
     n1, n2 = field.shape
     idx = np.arange(n1 * n2)
     frac = np.stack([(idx // n2) / n1, (idx % n2) / n2,
@@ -64,8 +60,8 @@ def per_op_delta(field, ops):
     vals = field.ravel()
     mx = float(np.nanmax(field))
     out = []
-    for r in np.asarray(ops):
-        f2 = frac @ rotation_inverse(r)
+    for o in range(int(np.asarray(ops.rotations).shape[0])):
+        f2 = ops.apply(frac, o)
         i2 = np.rint(f2[:, 0] * n1).astype(int) % n1
         j2 = np.rint(f2[:, 1] * n2).astype(int) % n2
         out.append(float(np.abs(vals - vals[i2 * n2 + j2]).max() / mx))
@@ -81,7 +77,7 @@ def state_symmetry_flags(ops, M, supercell_poscar):
     sc_ops = np.asarray(spglib.get_symmetry_dataset(cell, symprec=1e-3).rotations)
     minv_t = np.linalg.inv(M).T
     flags = []
-    for r in np.asarray(ops):
+    for r in np.asarray(ops.rotations):
         r_sc = minv_t @ np.asarray(r, float) @ M.T
         flags.append(bool(np.any(np.all(np.isclose(sc_ops, r_sc, atol=1e-6),
                                      axis=(1, 2)))))
@@ -116,7 +112,7 @@ def build(npz, prim_poscar, supercell_poscar, out, png=None, height=2.45,
                   for chunk in matrix.replace("\n", ";").split(";")
                   if chunk.split()])
     prim = read_poscar(prim_poscar)
-    ops, _ = P.get_ops(prim)
+    ops = primitive_symmetry_ops(prim, 1e-4)
     field = ef_field_of(npz)
     d = per_op_delta(field, ops)
     flags = state_symmetry_flags(ops, M, supercell_poscar)
@@ -125,26 +121,46 @@ def build(npz, prim_poscar, supercell_poscar, out, png=None, height=2.45,
         floor = float(np.max(per_op_delta(ef_field_of(direct_npz), ops)))
 
     if panels == "a":
-        # 只要 (a): 展开后的 A(k,E_F) —— 六重对称一眼可见, 单栏。
-        # δ(R) 的逐操作数值放在正文里(它是数字, 不需要一张图)。
+        # 只要 (a): 展开后的 A(k,E_F), 单栏。δ(R) 的逐操作数值在 Table III。
+        #
+        # ⚠ **笛卡尔坐标**(2π/Å), 与全篇其余的图同一坐标系: 分数方格上
+        # imshow 会把 BZ 的几何画歪(倒格矢基不正交), 读者无从看出"这个场
+        # 对哪些操作对称"。场本身是**未对称化**的逐带重建(ef_field_of)——
+        # 协变性测的就是平均之前的权重, 不能换成 npz 里对称化后的 A。
+        b_full = np.asarray(reciprocal(prim.lattice))
+        b2d = b_full[:2, :2]
+        hexv = np.asarray(P.bz_hexagon(b_full), dtype=float)
+        n1, n2 = field.shape
+        f_pad, fx_pad, fy_pad = FF.pad_field(
+            field, np.arange(n1) / n1, np.arange(n2) / n2, pad=1)
+        X, Y = FF.cart_grid(fx_pad, fy_pad, b2d)
         fig = plt.figure(figsize=(3.4, height))
         ax = fig.add_subplot(111)
         # turbo(低端深蓝)⇒ 与全篇的图同色系(旧 paper 的图也是蓝底)
-        im = ax.imshow(field.T, origin="lower", extent=[0, 1, 0, 1],
-                       cmap="turbo", vmin=0, vmax=float(np.nanmax(field)),
-                       interpolation="nearest")
+        im = ax.pcolormesh(X, Y, f_pad, cmap="turbo", vmin=0,
+                           vmax=float(np.nanmax(field)), shading="gouraud",
+                           rasterized=True)
+        bz_patch = Polygon(hexv, closed=True, fill=False,
+                           edgecolor="#55659f", lw=0.8, ls="--", alpha=0.7)
+        ax.add_patch(bz_patch)
+        im.set_clip_path(bz_patch)
+        hx0, hx1 = hexv[:, 0].min(), hexv[:, 0].max()
+        hy0, hy1 = hexv[:, 1].min(), hexv[:, 1].max()
+        mgx, mgy = 0.08 * (hx1 - hx0), 0.08 * (hy1 - hy0)
+        ax.set_xlim(hx0 - mgx, hx1 + mgx)
+        ax.set_ylim(hy0 - mgy, hy1 + mgy)
         ax.set_aspect("equal")
         ax.set_title(LBL["unfolded"][lang], fontsize=S.FS_TITLE)
-        ax.set_xlabel(LBL["k1"][lang])
-        ax.set_ylabel(LBL["k2"][lang])
+        ax.set_xlabel(r"$k_1$ (2$\pi$/Å)")
+        ax.set_ylabel(r"$k_2$ (2$\pi$/Å)")
         ax.tick_params(labelsize=S.FS_TICK)
         S.strip_decorations(ax)
-        cax = fig.add_axes([0.86, 0.20, 0.045, 0.55])
+        cax = fig.add_axes([0.875, 0.20, 0.035, 0.55])
         cb = fig.colorbar(im, cax=cax)
         cb.set_label(r"$A(\mathbf{k},E_F)$", fontsize=S.FS_ANNOT)
         cb.ax.tick_params(labelsize=S.FS_TICK)
         cb.outline.set_visible(False)
-        fig.subplots_adjust(left=0.16, right=0.84, top=0.90, bottom=0.14)
+        fig.subplots_adjust(left=0.135, right=0.855, top=0.90, bottom=0.14)
         S.save(fig, out, png_preview=png)
         plt.close(fig)
         print("逐操作 delta(R):")

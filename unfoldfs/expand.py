@@ -32,8 +32,9 @@ min = max = 1 ⇒ 多源求和在当前流程里是**恒等变换** —— 见 d
 
 k 侧约定: ``k'_prim = (K + g)·(M^-1)^T`` —— 倒空间用 M^-T, **注意转置**。
 
-对称操作作用到倒空间分数坐标上是 ``k @ R^-1 + t``(分数基的伴随是 R^-1,
-不是 R^T)—— 与 ``geometry.SymmetryOps.apply`` 同口径。
+对称操作作用到倒空间分数坐标上是 ``k @ R^-1``(分数基的伴随是 R^-1,
+不是 R^T; 实空间平移 t 只贡献相位, 不加到 k 上)—— 与
+``geometry.SymmetryOps.apply`` 同口径。
 
 ``k_cart`` 取**候选的**分数坐标(落在 [0,1)³ 内)而不是轨道像 p_i: 后者经
 ``ops.apply`` 取模后可能出现 0.99999997(真实格点是 0.0), 直接用会让
@@ -98,13 +99,6 @@ class ExpandedData:
     band_w: np.ndarray
     valid: np.ndarray
     spec: GridSpec
-    orbital_weights: Optional[np.ndarray] = None
-    """逐轨道谱权重 (n_points, n_band_eff, norb); 默认 None(不计算)。
-
-    只有 ``unfold_supercell(..., with_orbitals=True)`` 时才有。
-    ⚠ 各轨道的权重之和**不等于** band_w(交叉项)⇒ 成分占比要用
-       ``W_orb / Σ_n W_orb`` 归一化后使用。
-    """
 
 
 def _grid_frac_points(gm: GridMap) -> np.ndarray:
@@ -113,17 +107,17 @@ def _grid_frac_points(gm: GridMap) -> np.ndarray:
     轨道代表点 ``ir_k_prim[ir]`` 经 ``rot_of_full[i]`` 号对称操作即得网格
     点 i; ``rot_of_full[i] == -1`` 表示该点就是代表点本身。
 
-    ⚠ 对称操作作用到**倒空间**分数坐标上是 ``k @ R^-1 + t``(不是 ``k @ R^T``) ——
-    分数基下的算符不是正交阵。与 ``SymmetryOps.apply`` 同口径(两者必须一致,
-    否则轨道像与网格点对不上, 展开会报"没有候选覆盖")。
+    ⚠ 对称操作作用到**倒空间**分数坐标上是 ``k @ R^-1``(不是 ``k @ R^T``) ——
+    分数基下的算符不是正交阵。实空间平移 t **不**加到 k 上(只贡献相位)；
+    与 ``SymmetryOps.apply`` 同口径(两者必须一致, 否则轨道像与网格点对不上,
+    展开会报"没有候选覆盖")。
     """
     ir = np.asarray(gm.full_to_ir, dtype=int)
     rot = np.asarray(gm.rot_of_full, dtype=int)
     idx = np.where(rot < 0, 0, rot)
     rots = gm.ops.rotations[idx]            # (n,3,3)
-    trans = gm.ops.translations[idx]        # (n,3)
     invs = np.stack([rotation_inverse(r) for r in rots])   # (n,3,3) 整数
-    p = np.einsum("oj,ojk->ok", gm.ir_k_prim[ir], invs) + trans
+    p = np.einsum("oj,ojk->ok", gm.ir_k_prim[ir], invs)
     p = np.mod(p, 1.0)
     fixed = rot < 0
     if fixed.any():
@@ -144,8 +138,7 @@ def _wrap01(v: np.ndarray) -> np.ndarray:
 
 
 def _merge_source_bands(sources: List[Tuple[np.ndarray, np.ndarray]],
-                        merge_tol: float,
-                        orbitals: Optional[List[np.ndarray]] = None):
+                        merge_tol: float):
     """把多个源的带按**能量对齐**合并: 能量相同(差 <= merge_tol)的带权重相加。
 
     ``sources`` = [(能量数组, 权重数组), ...]; 每个数组已按能量升序、且**不含**
@@ -156,18 +149,12 @@ def _merge_source_bands(sources: List[Tuple[np.ndarray, np.ndarray]],
     * 同一个源内部的匹配是**单调**的(第 n 条带只会匹配到第 n 条已合并带之后
       的位置)⇒ 简并带在源之间也能一一对上;
     * 合并后的列表按能量升序(稳定排序 ⇒ 源 0 的顺序不变)。
-
-    ``orbitals`` 给了就同时合并逐轨道权重(每个元素是该源的 (n_band, norb)
-    数组, 与 sources 一一对应), 返回值多一个 (n_merged, norb) 数组。
     """
     merged_e: List[float] = []
     merged_w: List[float] = []
     merged_src: List[set] = []
-    merged_o: List[np.ndarray] = []
-    n_orb = 0 if orbitals is None else int(np.asarray(orbitals[0]).shape[1])
     for s, (e_src, w_src) in enumerate(sources):
         cursor = 0
-        o_src = None if orbitals is None else np.asarray(orbitals[s], dtype=float)
         for idx, (e, w) in enumerate(zip(np.asarray(e_src, float),
                                          np.asarray(w_src, float))):
             hit = -1
@@ -180,26 +167,17 @@ def _merge_source_bands(sources: List[Tuple[np.ndarray, np.ndarray]],
                 merged_e.append(float(e))
                 merged_w.append(float(w))
                 merged_src.append({s})
-                if orbitals is not None:
-                    merged_o.append(o_src[idx])
             else:
                 merged_w[hit] += float(w)
                 merged_src[hit].add(s)
-                if orbitals is not None:
-                    merged_o[hit] = merged_o[hit] + o_src[idx]
                 cursor = hit + 1
     if not merged_e:
         empty = np.zeros(0, dtype=float)
-        if orbitals is None:
-            return empty, empty
-        return empty, empty, np.zeros((0, n_orb), dtype=float)
+        return empty, empty
     e = np.array(merged_e, dtype=float)
     w = np.array(merged_w, dtype=float)
     order = np.argsort(e, kind="stable")
-    if orbitals is None:
-        return e[order], w[order]
-    o = np.asarray(merged_o, dtype=float)[order]
-    return e[order], w[order], o
+    return e[order], w[order]
 
 
 def expand_to_full_grid(unfolded: UnfoldedResult, grid_map: GridMap,
@@ -268,13 +246,10 @@ def expand_to_full_grid(unfolded: UnfoldedResult, grid_map: GridMap,
     else:
         valid = np.isfinite(energies)
     kcand = np.asarray(unfolded.k_cand, dtype=float)
-    orb_src = unfolded.orbital_weights      # (n_k, detM, n_band_eff, norb) 或 None
-    n_orb = 0 if orb_src is None else int(orb_src.shape[3])
 
     # 每个网格点的源列表: [(能量, 权重, 候选分数坐标), ...]
     src_e: List[List[np.ndarray]] = [[] for _ in range(n_points)]
     src_w: List[List[np.ndarray]] = [[] for _ in range(n_points)]
-    src_o: List[List[np.ndarray]] = [[] for _ in range(n_points)]
     src_frac: List[List[np.ndarray]] = [[] for _ in range(n_points)]
     primary: Dict[int, Tuple[int, int]] = {}      # 网格点 -> (K, 候选)(前 n_k 行)
     for k in range(n_rows):
@@ -310,8 +285,6 @@ def expand_to_full_grid(unfolded: UnfoldedResult, grid_map: GridMap,
             v = valid[k, j]
             src_e[i].append(energies[k, j][v])
             src_w[i].append(weights[k, j][v])
-            if orb_src is not None:
-                src_o[i].append(np.asarray(orb_src[k, j])[v])
             src_frac[i].append(cand[j])
             if k < n_k:
                 if i in primary:
@@ -330,20 +303,14 @@ def expand_to_full_grid(unfolded: UnfoldedResult, grid_map: GridMap,
             "集合不一致?")
 
     # 多源合并: 同一网格点的各源的带按能量对齐后相加
-    if orb_src is None:
-        merged = [_merge_source_bands(list(zip(src_e[i], src_w[i])), merge_tol)
-                  for i in range(n_points)]
-    else:
-        merged = [_merge_source_bands(list(zip(src_e[i], src_w[i])), merge_tol,
-                                      src_o[i]) for i in range(n_points)]
+    merged = [_merge_source_bands(list(zip(src_e[i], src_w[i])), merge_tol)
+              for i in range(n_points)]
     # 带轴长度: 不小于展开结果原来的带轴长度(补位槽的口径保持不变)
     n_band_eff = int(energies.shape[2])
     for e, _ in [(m[0], m[1]) for m in merged]:
         n_band_eff = max(n_band_eff, int(e.size))
     band_e = np.full((n_points, n_band_eff), np.inf)
     band_w = np.zeros((n_points, n_band_eff))
-    band_orb = (np.zeros((n_points, n_band_eff, n_orb))
-                if orb_src is not None else None)
     out_valid = np.zeros((n_points, n_band_eff), dtype=bool)
     frac = np.zeros((n_points, 3))
     for i in range(n_points):
@@ -352,14 +319,11 @@ def expand_to_full_grid(unfolded: UnfoldedResult, grid_map: GridMap,
         band_e[i, :m] = e
         band_w[i, :m] = w
         out_valid[i, :m] = True
-        if band_orb is not None:
-            band_orb[i, :m] = merged[i][2]
         # k_cart 取**候选的**分数坐标(落在 [0,1)³ 内)而不是轨道像 p_i
         frac[i] = src_frac[i][0]
     k_cart = frac @ np.asarray(gm.b_prim, dtype=float)
     return ExpandedData(k_cart=k_cart, band_e=band_e, band_w=band_w,
-                         valid=out_valid, spec=gm.spec,
-                         orbital_weights=band_orb)
+                         valid=out_valid, spec=gm.spec)
 
 
 def build_spectral_function(expanded: ExpandedData, e_grid: np.ndarray,
@@ -398,8 +362,8 @@ def point_group_orbits(grid: np.ndarray, ops: SymmetryOps, *,
     """把网格点按**原胞点群轨道**分组(修复轮 5)。
 
     轨道 = 用 ``ops`` 的每个操作把点 i 映到网格上的所有点(**去重**): 动量作用
-    是 ``k·R⁻¹ + t``(见 ``geometry.SymmetryOps.apply`` —— 倒空间的伴随是 R⁻¹,
-    不是 Rᵀ)。返回每个轨道的成员下标数组(升序)。
+    是 ``k·R⁻¹``(见 ``geometry.SymmetryOps.apply`` —— 倒空间的伴随是 R⁻¹,
+    不是 Rᵀ; 实空间平移不改变约化 k)。返回每个轨道的成员下标数组(升序)。
 
     * 只有**把网格映射到自身**的操作才参与(``grid.filter_ops_by_grid`` 已
       做过筛选); 映不回网格上的像(周期距离 > tol)不参与;

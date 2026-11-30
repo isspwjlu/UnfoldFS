@@ -5,20 +5,22 @@
 # 数据换成**平面波路线**的结果(同一超胞计算, 只换投影基)。
 #
 # 两个数据源:
-#   DATA   = 平面波路线的 TaS2/NbSe2 算例(默认 F:/tmp/tas2_pw)
+#   DATA   = 平面波路线的 TaS2/NbSe2 算例(默认 F:/tmp/tas2_pw500, @500)
 #   DEFECT = 缺陷超胞的本地数据(仓库 .fsdata/); 服务器端见 make_defect_pw.sh
 #
-# 图的清单(与 paper_pw/main.tex 的图号对应):
-#   fig1_bands      图 3  展开能带(原胞 + 两个超胞, 叠原胞的带)
-#   fig2_covariance 图 1  协变性: A(k,E_F) + 逐操作 δ(R)(含地板线)
-#   fig4_verify     图 2  验证: TaS2/NbSe2 各三个面板(背景场 + 费米面)
+# 图的清单(与 paper_pw/main.tex 的图号对应 —— 最终 6 图):
+#   fig2_covariance 图 1  协变性: A(k,E_F)(单面板; 逐操作 δ(R) 在 Table III)
+#   fig1_bands      图 2  展开能带(原胞 + 两个超胞, 折叠图像)
+#   fig4_verify     图 3  验证: TaS2/NbSe2 各三个面板(背景场 + 费米面)
 #   fig5_ridge      图 4  脊顶 vs 等值线
-#   fig6_velocity   图 7  费米速度
-#   fig7_cdw39      图 5  CDW 态的展开谱
-#   fig8_defect     图 6  缺陷超胞(含同能量对照 + 主导度)
+#   fig6_velocity   图 5  费米速度
+#   fig7_cdw39      图 6  CDW 态的展开谱
+# (缺陷超胞图已从论文移除; 脚本 paper_fig_defect.py 仍在。)
 set -e
 HERE="$(cd "$(dirname "$0")" && pwd)"
-DATA="${DATA:-F:/tmp/tas2_pw}"
+# @500 重算的数据目录(ENCUT=500, TaS2/NbSe2 均 96×96); @400 旧数据保留在
+# F:/tmp/tas2_pw/ 供溯源对比, 不再用于出图。
+DATA="${DATA:-F:/tmp/tas2_pw500}"
 DEFECT="${DEFECT:-$HERE/../../.fsdata}"
 OUT="${OUT:-$HERE/../../paper_pw/figs}"
 export PYTHONIOENCODING=utf-8
@@ -27,15 +29,21 @@ cd "$DATA"
 
 TAS_TITLE='primitive cell (direct calculation),$3\times1\times1$ supercell,$\sqrt{3}\times\sqrt{3}$ supercell'
 
-# --------------------------------------------------------------- 图 3 展开能带
-# ⚠ 平面波路线的权重**近乎二值**(93% 的点 = 1) ⇒ 必须用 symlog 色标,
-#   否则副本全被压成同一个颜色。而且必须**叠上原胞的带**(白线), 否则
-#   读者只看到一堆饱和的亮带, 看不出"原胞的带被重建出来了"。
-python "$HERE/paper_fig_bands.py" --ef -1.501119 \
+# --------------------------------------------------------------- 图 2 展开能带
+# **折叠图像**(`--color-by folded` 是画法): 数据是 `--unfold-mode full` 的 .dat
+# (96 条超胞带, 每条只画一次, 颜色 = 它在**匹配候选**上的权重)。
+# 实测(1T-TaS2, 3x1x1 band path, @500): 95.3% 的态主导度 >0.99(几乎唯一属于
+# 一个候选)⇒ 主带(w≈1), 就是原胞的带; 约 1.5% 的态被两个候选平分(w≈0.5)。
+# 属于其它候选的态在匹配候选上 w≈0 ⇒ 真实权重不可见, 故用约定的固定小值
+# (0.11)画成暗蓝细线(折叠副本)。**不能**用 `--unfold-mode fold`: 它把同一
+# 能量在每个候选通道各画一次, 三者完全重合, 只会把图叠成过饱和的亮块。
+# 数据来自服务器上 `--unfold-mode full` 的展开(unfoldfs_e2e_ta/bandfs96_*)。
+# --ef = @500 原胞直算的 DOSCAR 费米能(-1.501418; @400 时是 -1.501119)。
+python "$HERE/paper_fig_bands.py" --ef -1.501418 \
   --prim-dat tas2_prim.dat --unfold tas2_full_sc_pw.dat,tas2_full_scsqrt3_pw.dat \
-  --titles "$TAS_TITLE" --labels '$\Gamma$:0,M:1.078,K:1.700,$\Gamma$:2.945' \
+  --titles "$TAS_TITLE" --labels '$\Gamma$:0,M:1.0781,K:1.7005,$\Gamma$:2.9453' \
   --out "$OUT/fig1_bands.pdf" --png "$OUT/fig1_bands.png" \
-  --e-min -4.2 --e-max 1.0 --sigma 0.06 --color-scale symlog --overlay-prim
+  --e-min -4.2 --e-max 1.0 --sigma 0.05 --color-by folded --height 3.6
 
 # --------------------------------------------------------------- 图 1 协变性
 python "$HERE/paper_fig_pw_covariance.py" \
@@ -49,24 +57,24 @@ python "$HERE/paper_fig_fs_field.py" \
   --tas2-prim PRIMCELL.vasp \
   --tas2-npz tas2_fs96_prim_pwref.npz,tas2_fs96_sc3x1x1_pw.npz,tas2_fs96_scsqrt3_pw.npz \
   --nbse2-prim NbSe2_prim.vasp \
-  --nbse2-npz nbse2/nbse2_fs48_prim_pwref.npz,nbse2/nbse2_fs48_sc3x1x1_pw.npz,nbse2/nbse2_fs48_scsqrt3_pw.npz \
+  --nbse2-npz nbse2/nbse2_fs96_prim_pwref.npz,nbse2/nbse2_fs96_sc3x1x1_pw.npz,nbse2/nbse2_fs96_scsqrt3_pw.npz \
   --out "$OUT/fig4_verify.pdf" --png "$OUT/fig4_verify.png"
 
 # --------------------------------------------------------------- 图 4 脊顶
-python "$HERE/paper_fig_ridge.py" --npz nbse2/nbse2_fs48_prim_pwref.npz \
+python "$HERE/paper_fig_ridge.py" --npz nbse2/nbse2_fs96_prim_pwref.npz \
   --prim NbSe2_prim.vasp \
   --out "$OUT/fig5_ridge.pdf" --png "$OUT/fig5_ridge.png"
 
 # --------------------------------------------------------------- 图 7 费米速度
-python "$HERE/paper_fig_vf.py" --npz-prim nbse2/nbse2_fs48_prim_pwref.npz \
-  --npz-unf nbse2/nbse2_fs48_sc3x1x1_pw.npz \
+python "$HERE/paper_fig_vf.py" --npz-prim nbse2/nbse2_fs96_prim_pwref.npz \
+  --npz-unf nbse2/nbse2_fs96_sc3x1x1_pw.npz \
   --out "$OUT/fig6_velocity.pdf" --png "$OUT/fig6_velocity.png" --height 2.6
 
 # --------------------------------------------------------------- 图 5 CDW 展开谱
 python "$HERE/paper_fig_cdw.py" --ef 5.389338 \
   --assign tas2_cdw39_pw.dat --full tas2_cdw39_pw_full.dat \
   --width 3.4 --height 2.4 --sigma 0.06 --e-min -3.0 --e-max 1.5 \
-  --labels '$\Gamma$:0,M:1.080,K:1.703,$\Gamma$:2.950,A:3.475,L:4.555,H:5.178,A:6.424' \
+  --labels '$\Gamma$:0,M:1.0805,K:1.7043,$\Gamma$:2.9520,A:3.4785,L:4.5590,H:5.1829,A:6.4305' \
   --out "$OUT/fig7_cdw39.pdf" --png "$OUT/fig7_cdw39.png"
 
 # 缺陷超胞的图已随缺陷一节从论文中移除(24x24 网格给出的费米面

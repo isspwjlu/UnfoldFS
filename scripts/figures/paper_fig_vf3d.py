@@ -9,7 +9,7 @@
       (a)(b) **共用同一个色标** ⇒ 颜色的错位直接可见;
   (c) 沿过 Γ 切线的带色散: 说明为什么两壁处的带不在 E_F。
 
-数据与口径见 paper/fact_sheet.md §2.13; 逐点数值与 paper_fig_velocity.py 同源。
+数据与口径见 paper_orbital_old/fact_sheet.md §2.13; 逐点数值与 paper_fig_velocity.py 同源。
 """
 from __future__ import annotations
 

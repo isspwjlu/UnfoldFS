@@ -30,19 +30,19 @@
 
 坐标约定(与 geometry.py / unfold.py 一致):
 
-* 超胞倒格矢基 ``B_super = B_prim · M^{-T}``(行向量约定) ⇒ 整数索引 n 的
+* 超胞倒格矢基 ``B_super = M^{-T} · B_prim``(行向量约定) ⇒ 整数索引 n 的
   平面波在原胞倒空间基下的分数坐标 = ``n · M^{-T}``;
 * 总动量 ``K + G`` 的原胞分数坐标 = ``(k_super + n) · M^{-T}``;
 * 候选 k0 的等价类判据: ``(k_super + n) · M^{-T} ≡ k0 · M^{-T} (mod 1)``。
 """
 from __future__ import annotations
 
-from typing import Optional, Tuple
+from typing import Tuple
 
 import numpy as np
 
 __all__ = [
-    "plane_wave_class_labels", "plane_wave_weights", "class_labels_for_candidates",
+    "plane_wave_weights", "class_labels_for_candidates",
     "PLANE_WAVE_WEIGHT_NOTE",
 ]
 

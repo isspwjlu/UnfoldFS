@@ -190,26 +190,32 @@ def test_filter_ops_keeps_all_ops_for_regular_hex_grid():
     assert filtered.rotations.shape[0] == 12
 
 
-def test_filter_ops_rejects_translation_off_grid():
-    """平移不落在网格上 -> 该操作不保持网格; 全部不保持时报错。"""
+def test_filter_ops_ignores_the_real_space_translation():
+    """实空间平移不改变约化 k ⇒ 只按旋转筛选; t=0.3 的恒等操作仍保留。"""
     spec = GridSpec(p=(2, 2, 1), grid_type="gamma", shift=(0.0, 0.0, 0.0))
     grid = primitive_grid_points(spec)
     eye = np.eye(3, dtype=int)
     ops = SymmetryOps(np.array([eye]), np.array([[0.3, 0.0, 0.0]]))
+    assert filter_ops_by_grid(ops, grid).rotations.shape[0] == 1
+
+
+def test_filter_ops_rejects_a_rotation_that_leaves_the_grid():
+    """旋转把格点映到网格之外 ⇒ 该操作不保持网格; 全部不保持时报错。"""
+    # MP 网格: x=(i+0.5)/4, y=z=0.5; 交换 x<->y 把 x=0.5 映到 x 网格之外
+    grid = primitive_grid_points(GridSpec((4, 1, 1), "mp", (0.0, 0.0, 0.0)))
+    swap = np.array([[0, 1, 0], [1, 0, 0], [0, 0, 1]])
+    ops = SymmetryOps(np.array([swap]), np.zeros((1, 3)))
     with pytest.raises(ValueError):
         filter_ops_by_grid(ops, grid)
 
 
-def test_filter_ops_rejects_half_translation_on_odd_grid():
-    """2x2 网格允许 0.5 平移; 3x3 网格不允许(0.5 不是 3-网格向量)。"""
+def test_filter_ops_ignores_the_half_translation_on_any_grid():
+    """0.5 平移同样不作用到 k 上: 2x2 与 3x3 网格都保留该恒等操作。"""
     eye = np.eye(3, dtype=int)
-    even = SymmetryOps(np.array([eye]), np.array([[0.5, 0.0, 0.0]]))
-    grid2 = primitive_grid_points(GridSpec((2, 2, 1), "gamma", (0.0, 0.0, 0.0)))
-    assert filter_ops_by_grid(even, grid2).rotations.shape[0] == 1
-
-    grid3 = primitive_grid_points(GridSpec((3, 3, 1), "gamma", (0.0, 0.0, 0.0)))
-    with pytest.raises(ValueError):
-        filter_ops_by_grid(even, grid3)
+    half = SymmetryOps(np.array([eye]), np.array([[0.5, 0.0, 0.0]]))
+    for p in ((2, 2, 1), (3, 3, 1)):
+        grid = primitive_grid_points(GridSpec(p, "gamma", (0.0, 0.0, 0.0)))
+        assert filter_ops_by_grid(half, grid).rotations.shape[0] == 1
 
 
 def test_decompose_grid_counts_distinct_points_not_operations():
@@ -224,8 +230,8 @@ def test_decompose_grid_counts_distinct_points_not_operations():
     assert mult.max() == 1                   # 重复的恒等操作不增加轨道大小
 
 
-def test_decompose_grid_handles_translation_residual():
-    """平移带 ~3e-8 残差时仍须落到正确格点(截断取整会静默错一格)。"""
+def test_decompose_grid_ignores_the_real_space_translation():
+    """平移(含 ~3e-8 残差)不参与映射: 两个恒等操作各自把每点映到自己。"""
     spec = GridSpec(p=(2, 2, 1), grid_type="gamma", shift=(0.0, 0.0, 0.0))
     grid = primitive_grid_points(spec)
     eye = np.eye(3, dtype=int)
@@ -237,10 +243,7 @@ def test_decompose_grid_handles_translation_residual():
     assert filtered.rotations.shape[0] == 2
     ir_idx, mult, full_to_ir, rot = decompose_grid(grid, filtered)
     assert sum(mult) == grid.shape[0]
-    assert mult.max() == 2                    # (0,0) 与 (0.5,0) 属同一轨道
-    # grid 行序: (0,0,0) (0,0.5,0) (0.5,0,0) (0.5,0.5,0)
-    assert full_to_ir[0] == full_to_ir[2]
-    assert full_to_ir[0] != full_to_ir[1]
+    assert np.all(mult == 1)                  # 轨道只由旋转决定
 
 
 def test_decompose_grid_partitions_grid_into_orbits():

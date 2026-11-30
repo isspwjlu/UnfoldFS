@@ -1,7 +1,6 @@
 """fs 模块测试: 脊顶提取(三道闸门) + 协变性诊断 + 验证协议 + 费米速度。
 
-核心断言都是**结构性**的(在人工构造的场上有确定答案), 不依赖 fixture 的
-物理精度 —— fixture 的 PROCAR 只有 3 位小数, 且只有 2 个 k 点。
+核心断言都是**结构性**的(在人工构造的场上有确定答案), 不依赖外部数据文件。
 
 ⚠ 与论文出图脚本的关系: unfoldfs.fs 是那些脚本里逻辑的**包内版本**,
    语义必须一致(论文里的数字由此产生)。所以这里也断言两条路给出的
@@ -10,10 +9,10 @@
 import numpy as np
 import pytest
 
-from unfoldfs.fs import (crest_curves, crest_field, dispersion,
-                         fermi_velocity, fold_to_bz, load_spectral_npz,
-                         point_to_segment_distance, spectral_curves,
-                         split_at_jumps, verify_fermi_surface,
+from unfoldfs.fs import (_sample_periodic_bilinear, crest_curves, crest_field,
+                         dispersion, fermi_velocity, fold_to_bz,
+                         load_spectral_npz, point_to_segment_distance,
+                         spectral_curves, split_at_jumps, verify_fermi_surface,
                          velocity_to_si)
 from unfoldfs.geometry import SymmetryOps
 
@@ -158,6 +157,37 @@ def test_dispersion_is_one_when_a_peak_is_mapped_to_zero():
     assert dmax == pytest.approx(1.0, abs=1e-12)
 
 
+def test_dispersion_ignores_the_real_space_translation_of_the_operation():
+    """空间群操作 {R|t} 的实空间平移**不**作用到约化 k 上(t 只贡献相位)。
+
+    恒等旋转 + 平移 (1/2,0): 像就是 k 自己 ⇒ δ = 0。旧约定把 t 加到 k 上,
+    会得到 δ=(n/2)/(n-1) —— 那是错误约定(1H-NbSe₂ 的 t=(0,0,0.997)
+    会让 12 个操作只剩 6 个, 六重背景退化成二重)。
+    """
+    n = 8
+    field = np.repeat(np.arange(n, dtype=float)[:, None], n, axis=1)
+    ops = SymmetryOps(rotations=np.eye(3, dtype=int)[None, :, :],
+                      translations=np.array([[0.5, 0.0, 0.0]]))
+    dmax, _ = dispersion(field, ops, np.eye(3))
+    assert dmax == pytest.approx(0.0, abs=1e-12)
+
+
+def test_periodic_bilinear_samples_between_grid_points():
+    """像落在格点之间时用周期双线性取样, 不按最近邻四舍五入。
+
+    n=5、场 f(i,j)=i, 取 x=2.5/5(格点 2 与 3 之间): 双线性给出 2.5,
+    最近邻只会给出 2 或 3。x=-0.5/5 跨周期边界, 在 i=4 与 i=0 之间 ⇒ 2。
+    """
+    n = 5
+    field = np.repeat(np.arange(n, dtype=float)[:, None], n, axis=1)
+    fx = np.arange(n) / n
+    fy = np.arange(n) / n
+    val = _sample_periodic_bilinear(field, fx, fy,
+                                    np.array([[2.5 / n, 0.0], [-0.5 / n, 0.0]]))
+    assert val[0] == pytest.approx(2.5, rel=1e-12)
+    assert val[1] == pytest.approx(2.0, rel=1e-12)
+
+
 # ------------------------------------------------------------------ 几何
 
 def test_point_to_segment_distance_is_smaller_than_vertex_distance():
@@ -256,17 +286,22 @@ def test_velocity_to_si_converts_fractional_derivative_to_metres_per_second():
     assert 1e5 < v[0] < 1e7
 
 
-def test_velocity_to_si_uses_the_inverse_b_not_the_b_norm():
-    """分数基不正交 ⇒ 必须用 B⁻¹ 而不是 |B|。
+def test_velocity_to_si_uses_the_inverse_transpose_not_the_inverse():
+    """分数基不正交 ⇒ 必须用 B⁻ᵀ(行向量链式法则), 不是 B⁻¹、也不是 |B|。
 
-    取一个非正交的 b2d: |B| 与 |B⁻¹| 相差很大, 用错会给出明显不同的答案。
+    k_cart = k_frac·B ⇒ ∂E/∂k_frac = (∂E/∂k_cart)·Bᵀ ⇒
+    ∇_k_cart E = ∇_k_frac E · B⁻ᵀ。取一个非对称的 b2d, 用一次线性场
+    E(k_frac) = k_frac·c 作解析对照: ∇_k_cart E = c·B⁻ᵀ。
     """
-    b2d = np.array([[1.0, 0.0], [0.5, 0.5]])       # 斜交的倒格矢
-    grad = np.array([[1.0, 0.0]])
-    v = velocity_to_si(grad, b2d)
-    expect = (np.linalg.norm(grad @ np.linalg.inv(b2d))
-              / 6.582119569e-16 * 1.0e-10)
+    b2d = np.array([[1.0, 0.5], [0.0, 1.0]])       # 非对称的斜交倒格矢
+    c = np.array([2.0, 3.0])                        # ∇_k_frac E
+    v = velocity_to_si(c, b2d)
+    grad_cart = c @ np.linalg.inv(b2d).T
+    expect = np.linalg.norm(grad_cart) / 6.582119569e-16 * 1.0e-10
     assert v[0] == pytest.approx(expect, rel=1e-9)
+    # 用错成 B⁻¹ 会给出不同的答案(这条断言防止回退)
+    wrong = np.linalg.norm(c @ np.linalg.inv(b2d))
+    assert not np.isclose(np.linalg.norm(grad_cart), wrong, rtol=1e-6)
 
 
 # ------------------------------------------------------------------ npz 载入
@@ -310,35 +345,6 @@ def test_spectral_at_ef_from_bands_ignores_invalid_slots():
     got = spectral_at_ef_from_bands(band_e, band_w, valid, e_grid, 0.0, 0.06)
     assert np.isfinite(got).all()
     assert (got >= 0).all()
-
-
-# ------------------------------------------------------------------ 轨道成分
-
-def test_orbital_fraction_at_peak_is_normalized_and_picks_the_crossing_band():
-    """轨道成分: 取能量最接近脊顶的那条带, 并归一化到和为 1。"""
-    from unfoldfs.fs import orbital_fraction_at_peak
-    n_band, n1, n2, n_orb = 3, 2, 2, 4
-    band_e = np.zeros((n_band, n1, n2))
-    band_e[0] = 0.5          # 远离脊顶
-    band_e[1] = 0.0          # 恰在 E*
-    band_e[2] = -0.4
-    orb = np.zeros((n_band, n1, n2, n_orb))
-    orb[1, :, :, 2] = 3.0    # 第 1 带集中在第 3 个轨道
-    orb[0] = 1.0
-    orb[2] = 1.0
-    valid = np.ones((n_band, n1, n2), dtype=bool)
-    e_star = np.zeros((n1, n2))
-    frac = orbital_fraction_at_peak(orb, band_e, valid, e_star)
-    assert frac is not None
-    assert frac.shape == (n1, n2, n_orb)
-    assert np.allclose(frac.sum(axis=-1), 1.0)
-    assert np.allclose(frac[:, :, 2], 1.0)      # 全部落在第 3 个轨道
-
-
-def test_orbital_fraction_at_peak_returns_none_without_orbital_data():
-    from unfoldfs.fs import orbital_fraction_at_peak
-    assert orbital_fraction_at_peak(None, np.zeros((1, 2, 2)), np.ones((1, 2, 2)),
-                                    np.zeros((2, 2))) is None
 
 
 # ------------------------------------------------------------------ 模糊
@@ -439,3 +445,46 @@ def test_symmetrize_field_averages_over_the_orbit():
     i, j = 1, 4
     assert out[i, j] == pytest.approx(out[j, i])
     assert out[i, j] != pytest.approx(field[i, j])
+
+
+def test_symmetrize_field_uses_the_mp_grid_origin():
+    """MP 网格从 (i+0.5)/n 开始; 索引与平均不能假设 Gamma 的原点。"""
+    from unfoldfs.fs import symmetrize_field
+    n = 4
+    fx = (np.arange(n) + 0.5) / n            # MP 网格
+    field = np.zeros((n, n))
+    field[1, 2] = 1.0
+    # x<->y 交换: (i, j) -> (j, i), 把 (1,2) 映到 (2,1); MP 网格同样保持
+    swap = np.array([[0, 1, 0], [1, 0, 0], [0, 0, 1]])
+    ops = SymmetryOps(rotations=np.array([np.eye(3, dtype=int), swap]),
+                      translations=np.zeros((2, 3)))
+    out = symmetrize_field(field, fx, fx, ops)
+    assert out[1, 2] == pytest.approx(0.5)
+    assert out[2, 1] == pytest.approx(0.5)
+
+
+def test_symmetrize_field_skips_ops_that_leave_the_grid():
+    """不把 MP 网格映到自身的操作必须整条剔除(否则轨道不是群轨道)。"""
+    from unfoldfs.fs import symmetrize_field
+    n1, n2 = 4, 1
+    fx = (np.arange(n1) + 0.5) / n1
+    fy = (np.arange(n2) + 0.5) / n2
+    field = np.arange(n1, dtype=float)[:, None].repeat(n2, axis=1)
+    swap = np.array([[0, 1, 0], [1, 0, 0], [0, 0, 1]])   # x<->y 不保持 4x1 网格
+    ops = SymmetryOps(rotations=np.array([np.eye(3, dtype=int), swap]),
+                      translations=np.zeros((2, 3)))
+    out = symmetrize_field(field, fx, fy, ops)
+    assert np.allclose(out, field)            # 只剩恒等操作
+
+
+def test_bilinear_uses_the_mp_grid_origin():
+    """在 MP 网格点上插值必须返回该点的值(旧实现会差半格)。"""
+    from unfoldfs.fs import _bilinear
+    n = 4
+    fx = (np.arange(n) + 0.5) / n
+    field = np.repeat(np.arange(n, dtype=float)[:, None], n, axis=1)
+    assert _bilinear(field, fx, fx, fx[2], fx[0]) == pytest.approx(2.0)
+    assert _bilinear(field, fx, fx, 0.5 * (fx[1] + fx[2]),
+                     fx[0]) == pytest.approx(1.5)
+    # 周期边界: 0.0 在 fx[3] 与 fx[0] 之间 ⇒ (3+0)/2
+    assert _bilinear(field, fx, fx, 0.0, fx[0]) == pytest.approx(1.5)

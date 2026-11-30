@@ -37,8 +37,8 @@ import numpy as np
 ROOT = pathlib.Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(ROOT))
 
-from unfoldfs.fs import (load_spectral_npz, spectral_at_ef_from_bands,  # noqa: E402
-                         rotation_inverse)
+from unfoldfs.fs import (load_spectral_npz,  # noqa: E402
+                         spectral_at_ef_from_bands)
 from unfoldfs.geometry import primitive_symmetry_ops, read_poscar  # noqa: E402
 
 
@@ -52,15 +52,19 @@ def parse_matrix(text: str) -> np.ndarray:
 
 
 def per_op_delta(field: np.ndarray, ops) -> np.ndarray:
-    """每个操作的 δ(R) = max_k |A(k) - A(Rk)| / max_k A(k)。"""
+    """每个操作的 δ(R) = max_k |A(k) - A(Rk)| / max_k A(k)。
+
+    ⚠ 操作必须按 ``k @ R^-1`` 作用(``SymmetryOps.apply``): 实空间平移不改变
+      约化 k, 不能加到 k 上。
+    """
     n1, n2 = field.shape
     idx = np.arange(n1 * n2)
     frac = np.stack([(idx // n2) / n1, (idx % n2) / n2, np.zeros_like(idx, float)], 1)
     vals = field.ravel()
     mx = float(np.nanmax(field))
     out = []
-    for r in np.asarray(ops.rotations):
-        f2 = frac @ rotation_inverse(r)
+    for o in range(int(np.asarray(ops.rotations).shape[0])):
+        f2 = ops.apply(frac, o)
         i2 = np.rint(f2[:, 0] * n1).astype(int) % n1
         j2 = np.rint(f2[:, 1] * n2).astype(int) % n2
         out.append(float(np.abs(vals - vals[i2 * n2 + j2]).max() / mx))

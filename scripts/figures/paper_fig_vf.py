@@ -9,7 +9,7 @@
       (验证协议在 v_F 上的版本: 展开只重排权重, 不该动费米面);
   (c) 反折叠的**等值面**(A(k,E_F) 的两壁), 按 v_F 着色 —— 图案被打乱。
 
-数据与口径见 paper/fact_sheet.md §2.13; 逐点数值与 paper_fig_velocity.py 同源。
+数据与口径见 paper_orbital_old/fact_sheet.md §2.13; 逐点数值与 paper_fig_velocity.py 同源。
 """
 from __future__ import annotations
 
@@ -121,8 +121,10 @@ def build(npz_prim, npz_unf, out, png=None, height=2.4, lang="en"):
             # 把**脊顶**叠上去(浅色细线)⇒ 一眼看出两壁是**夹着**真费米面的
             for curve, vals in pc_u:
                 if len(curve) >= 2:
-                    ax.plot(curve[:, 0], curve[:, 1], lw=0.7,
-                            color="#E8E8E8", alpha=0.85, zorder=5)
+                    # 白色脊顶线要压在两壁的彩色线**上面**且足够粗: 0.7 pt
+                    # 在 2.4 in 高的面板里几乎看不见(论文图注却要求读者看到它)。
+                    ax.plot(curve[:, 0], curve[:, 1], lw=1.1,
+                            color="white", alpha=0.95, zorder=6)
         ax.set_title(title, fontsize=S.FS_TITLE)
 
     # 色标: 竖直; **刻度在左、竖排标签在右** —— 横向的标签会压到 (c) 面板
