@@ -621,7 +621,8 @@ def read_fermisurfer_band(path: str) -> Dict:
 def write_spectral_npz(path: str, expanded: ExpandedData, b_prim: np.ndarray,
                        e_f: float, *, vbm: float, cbm: float, e_grid: np.ndarray,
                        sigma: float,
-                       provenance: Optional[Dict[str, object]] = None
+                       provenance: Optional[Dict[str, object]] = None,
+                       spectral_by_spin: Optional[Dict[int, np.ndarray]] = None
                        ) -> None:
     """写完整谱函数 + 元信息(自用/二次分析)。
 
@@ -643,6 +644,12 @@ def write_spectral_npz(path: str, expanded: ExpandedData, b_prim: np.ndarray,
     if provenance:
         extra.update({key: (np.array(value) if isinstance(value, str) else value)
                       for key, value in provenance.items()})
+    if spectral_by_spin:
+        # 自旋分辨的谱函数: 每个自旋**单独**合并得到(合并前就按自旋筛带),
+        # 所以 A_spin0 + A_spin1 == A(总谱)。
+        for s, arr in spectral_by_spin.items():
+            extra["A_spin%d" % int(s)] = np.asarray(arr, dtype=float)
+        extra["nspin"] = np.array(int(len(spectral_by_spin)))
     np.savez_compressed(
         path,
         A=a,

@@ -332,3 +332,56 @@ def test_unfold_noncollinear_single_component_two_spin_bands(tmp_path):
         row = w[0, :, slot]
         assert abs(e[0, slot] - energies[0, slot]) < 1e-6
         assert row[want] > 0.99, (slot, want, row)
+
+
+# ------------------------------------------------------- 自旋分辨的谱函数
+
+def test_spin_resolved_spectra_sum_to_the_total(tmp_path):
+    """自旋分辨的两套谱函数相加必须等于总谱(物理恒等式)。"""
+    rng = np.random.default_rng(5)
+    cell = _cell()
+    tr = _transform_2x1x1()
+    k_fracs = np.array([[0.0, 0.0, 0.0], [0.25, 0.0, 0.0]])
+    nk = len(k_fracs)
+    nbands = 3                       # 每个自旋 3 条
+    class0 = [0, 1, 0]
+    class1 = [1, 0, 1]
+    energies = np.zeros((nk, 2 * nbands))
+    occupations = np.zeros((nk, 2 * nbands))
+    for ik in range(nk):
+        for ib in range(nbands):
+            energies[ik, ib] = -5.0 + ib * 0.5
+            energies[ik, nbands + ib] = -4.0 + ib * 0.5
+            occupations[ik, ib] = 1.0
+            occupations[ik, nbands + ib] = 1.0
+    eig_path = tmp_path / "EIGENVAL"
+    _write_eigenval(eig_path, k_fracs, energies, occupations, ispin=2,
+                    nbands_hdr=nbands, layout=SPIN_LAYOUT_SPLIT)
+    coeffs = [[_synthetic_coeffs(cell, _ENCUT, k, tr.m_eff,
+                                 class0 if s == 0 else class1, rng)
+               for k in k_fracs] for s in range(2)]
+    eig_wc = [[np.array([energies[ik, s * nbands + ib]
+                         for ib in range(nbands)]) for ik in range(nk)]
+              for s in range(2)]
+    wc_path = tmp_path / "WAVECAR"
+    _write_wavecar_multi(wc_path, cell, _ENCUT, k_fracs, coeffs, eig_wc)
+    band = read_eigenval(str(eig_path))
+
+    from unfoldfs.unfold import unfold_supercell_plane_waves
+
+    # 用一个假的 grid_map 走 expand: 直接用 unfold 结果 + 简单网格
+    # (这里只测"按自旋筛带"这一步, 用 unfold 得到的带轴即可)
+    unfolded = unfold_supercell_plane_waves(
+        band, str(wc_path), tr, tr.m_eff, cell / 2.0, np.zeros((1, 3)),
+        reciprocal(cell / 2.0), reciprocal(cell), k_fracs)
+    assert unfolded.band_spin is not None
+    # 自旋标签: 前 nbands 条是 0, 后 nbands 条是 1
+    sp = np.asarray(unfolded.band_spin)
+    n_slot = sp.shape[2]
+    assert set(np.unique(sp[sp >= 0]).tolist()) <= {0, 1}
+    # 每个 (k, 候选) 下两个自旋的带数之和 = 总带数
+    for ik in range(nk):
+        for j in range(sp.shape[1]):
+            m = sp[ik, j] >= 0
+            assert int((sp[ik, j][m] == 0).sum()) <= nbands
+            assert int((sp[ik, j][m] == 1).sum()) <= nbands

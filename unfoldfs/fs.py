@@ -20,7 +20,7 @@ A(k,E_F) 等值面(两壁), 用 :func:`spectral_curves`, 并注意那不是费�
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -64,6 +64,7 @@ class SpectralSlice:
     e_f         费米能级 (eV)
     sigma       展宽 (eV)
     k_frac      本切片的分数坐标 (n1*n2, 3)
+    a_by_spin   自旋分辨的谱函数 {自旋号: (n1,n2,nE)}; 非磁性体系为空
     """
 
     n1: int
@@ -79,6 +80,7 @@ class SpectralSlice:
     sigma: float
     k_frac: np.ndarray
     k_cart: np.ndarray
+    a_by_spin: dict = field(default_factory=dict)
 
     @property
     def a_ef(self) -> np.ndarray:
@@ -106,6 +108,14 @@ def load_spectral_npz(path: str, kz: Optional[float] = None) -> SpectralSlice:
     n1, n2, n3 = len(fx), len(fy), len(fz)
     k3 = n3 // 2 if kz is None else int(np.argmin(np.abs(fz - float(kz))))
     sel = np.arange(n1 * n2) * n3 + k3
+    a_by_spin = {}
+    for key in d.files:
+        if key.startswith("A_spin"):
+            try:
+                s_idx = int(key[len("A_spin"):])
+            except ValueError:
+                continue
+            a_by_spin[s_idx] = np.asarray(d[key])[sel].reshape(n1, n2, -1)
     return SpectralSlice(
         n1=n1,
         n2=n2,
@@ -120,6 +130,7 @@ def load_spectral_npz(path: str, kz: Optional[float] = None) -> SpectralSlice:
         sigma=float(d["sigma"]),
         k_frac=kf[sel],
         k_cart=np.asarray(d["k_cart"])[sel],
+        a_by_spin=a_by_spin,
     )
 
 

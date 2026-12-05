@@ -182,7 +182,8 @@ def _merge_source_bands(sources: List[Tuple[np.ndarray, np.ndarray]],
 
 def expand_to_full_grid(unfolded: UnfoldedResult, grid_map: GridMap,
                         *, tol: float = _MATCH_TOL,
-                        merge_tol: float = _MERGE_TOL) -> ExpandedData:
+                        merge_tol: float = _MERGE_TOL,
+                        spin: Optional[int] = None) -> ExpandedData:
     """把展开结果铺回完整均匀原胞网格(**多源求和**)。
 
     每个超胞 k 点 K 的每个候选 G 都落到**一个**原胞网格点上; **同一个网格点
@@ -246,6 +247,22 @@ def expand_to_full_grid(unfolded: UnfoldedResult, grid_map: GridMap,
     else:
         valid = np.isfinite(energies)
     kcand = np.asarray(unfolded.k_cand, dtype=float)
+
+    # ---- 自旋分辨: 在**合并之前**按自旋筛带 ----
+    # 合并会把不同超胞 k 的带按能量对齐并把权重相加; 若不同源的带属于不同
+    # 自旋, 合并后的槽位就是混合的, 无法再分开 ⇒ 必须先筛后合。
+    if spin is not None:
+        spin_lab = getattr(unfolded, "band_spin", None)
+        if spin_lab is None:
+            raise ValueError(
+                "展开结果里没有自旋标签(非磁性计算) ⇒ 无法做自旋分辨的展开")
+        keep = (np.asarray(spin_lab) == int(spin))
+        if not keep.any():
+            raise ValueError(
+                "展开结果里没有自旋 %d 的带(该计算可能不是磁性计算)" % int(spin))
+        energies = np.where(keep, energies, np.inf)
+        weights = np.where(keep, weights, 0.0)
+        valid = valid & keep
 
     # 每个网格点的源列表: [(能量, 权重, 候选分数坐标), ...]
     src_e: List[List[np.ndarray]] = [[] for _ in range(n_points)]

@@ -99,6 +99,9 @@ class UnfoldedResult:
     band_energies: Optional[np.ndarray] = None   # (n_k, n_band) 全部超胞带能量
     band_weights: Optional[np.ndarray] = None    # (n_k, detM, n_band)
     #   每条超胞带在**每个**候选通道上的权重(不是只保留归属到该候选的那些带)
+    band_spin: Optional[np.ndarray] = None       # (n_k, detM, n_band_eff)
+    #   **重组后**每条带的自旋分量号(0/1); 非磁性体系为 None。
+    #   与 energies/weights 同形 ⇒ 下游按自旋切片即可拿到自旋分辨的谱函数。
 
 
 def candidate_g_for_k(k_super_frac: np.ndarray, m_eff: np.ndarray,
@@ -366,16 +369,32 @@ def _pack_unfolded(w_best, band, band_idx, k_list, m_eff, tr, b_prim, b_super,
     energies = np.full((n_k, det_m, n_band_eff), np.inf)
     weights = np.zeros((n_k, det_m, n_band_eff))
     valid = np.zeros((n_k, det_m, n_band_eff), dtype=bool)
+    # 自旋标签: 跟着重组走(重组后第 t 条带对应原始带 order[t])
+    spin_raw = getattr(band, "band_spin", None)
+    spin_out = (np.full((n_k, det_m, n_band_eff), -1, dtype=int)
+                if spin_raw is not None else None)
+    spin_by_cand: List[List[np.ndarray]] = []
+    for ik in range(n_k):
+        row = []
+        for j in range(det_m):
+            sel = np.nonzero((assign[ik] == j) & nonzero[ik])[0]
+            order = sel[np.argsort(e_all[ik, sel], kind="stable")]
+            row.append(order)
+        spin_by_cand.append(row)
     for ik in range(n_k):
         for j in range(det_m):
             e, w = per_cand[ik][j]
             energies[ik, j, :e.size] = e
             weights[ik, j, :e.size] = w
             valid[ik, j, :e.size] = True
+            if spin_out is not None:
+                spin_out[ik, j, :e.size] = np.asarray(
+                    spin_raw)[band_idx[ik], spin_by_cand[ik][j]]
     return UnfoldedResult(k_cand=k_cand, energies=energies, weights=weights,
                           dominance=dominance,
                           valid=valid, dominance_report=report,
-                          band_energies=e_all, band_weights=w_best)
+                          band_energies=e_all, band_weights=w_best,
+                          band_spin=spin_out)
 
 
 def _plane_wave_primitive_coords(gidx: np.ndarray,

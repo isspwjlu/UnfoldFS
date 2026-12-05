@@ -25,7 +25,7 @@ import argparse
 import os
 import shutil
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import List, Optional, Sequence
 
 import numpy as np
@@ -450,7 +450,8 @@ def _print_convention_line(unfolded, det: int) -> None:
 
 def _write_spectral_npz(path: str, expanded, b_prim: np.ndarray, e_f: float, *,
                         vbm: float, cbm: float, e_grid: np.ndarray, sigma: float,
-                        symmetrize=None, ops=None, provenance=None) -> None:
+                        symmetrize=None, ops=None, provenance=None,
+                        spin_expanded=None) -> None:
     """写 ``A(k,E).npz``; 给定 ``symmetrize`` 时把文件里的 A 换成**对称化后**的。
 
     ``fsout.write_spectral_npz`` 自己从 ``expanded`` 重算 A(k,E) —— 而对称化是
@@ -463,10 +464,21 @@ def _write_spectral_npz(path: str, expanded, b_prim: np.ndarray, e_f: float, *,
 
     ``ops``: 对称化用的对称操作(缺省 = 原胞完整点群, 见
     ``expand.symmetrize_spectral_function``)。
+
+    ``spin_expanded``: {自旋号: ExpandedData} —— 磁性体系的自旋分辨谱函数
+    (每个自旋**单独**合并得到)。它们与总谱一样做对称化。
     """
+    spin_spectra = {}
+    if spin_expanded:
+        for s, exp_s in spin_expanded.items():
+            a_s = build_spectral_function(exp_s, e_grid, sigma)
+            if symmetrize is not None:
+                a_s = symmetrize_spectral_function(a_s, symmetrize, ops=ops)
+            spin_spectra[int(s)] = a_s
     write_spectral_npz(path, expanded, b_prim, e_f, vbm=vbm, cbm=cbm,
                        e_grid=e_grid, sigma=sigma,
-                       provenance=provenance)
+                       provenance=provenance,
+                       spectral_by_spin=spin_spectra or None)
     if symmetrize is None:
         return
     a = symmetrize_spectral_function(
@@ -576,6 +588,18 @@ def cmd_unfold(args: argparse.Namespace) -> int:
         strict_dominance=args.strict_dominance,
         min_dominance=_min_dominance(args))
     expanded = expand_to_full_grid(unfolded, gm)
+    # 磁性: 逐自旋**单独**铺网格(合并前就按自旋筛带 ⇒ 每个自旋有独立的
+    # 带轴, 合并后的槽位不会混合自旋), 谱函数 A_s(k,E) 随之得到。
+    spin_expanded = {}
+    if int(getattr(band, "nspin", 1)) > 1:
+        for _s in (0, 1):
+            try:
+                spin_expanded[_s] = expand_to_full_grid(unfolded, gm, spin=_s)
+            except ValueError as exc:
+                print(f"提示          : 自旋 {_s} 的展开不可用({exc})", file=sys.stderr)
+    if spin_expanded:
+        print(f"自旋分辨      : 已生成 {len(spin_expanded)} 套自旋分辨的谱函数"
+              f"(A_spin0 / A_spin1); fs 命令用 --spin up/down 提取对应的费米面")
 
     # ★ 点群轨道对称化(默认开): 把展开谱 A(k,E) 投影到"对称不变子空间" ——
     # 展开得到的谱权重在点群下**不协变**(docs/algorithms.md §15), 不对称化
@@ -638,7 +662,8 @@ def cmd_unfold(args: argparse.Namespace) -> int:
                         e_grid=e_grid, sigma=args.sigma,
                         symmetrize=gm if symmetrize else None,
                         ops=full_ops if symmetrize else None,
-                        provenance=provenance)
+                        provenance=provenance,
+                        spin_expanded=spin_expanded or None)
     print(f"已写出        : {npz_path}")
     # BXSF 只支持 Gamma 网格(见 docs/formats.md §3): MP 网格下跳过它,
     # 但把原因说清楚 —— 其余输出(FS.cube / band.N / npz)对 MP 网格都成立
@@ -940,6 +965,21 @@ def cmd_fs(args: argparse.Namespace) -> int:
     b2d = np.asarray(b_prim)[:2, :2]
     _warn_if_symmetry_undercounted(prim, _symprec(args))
 
+    # --- 自旋分辨: 用该自旋自己的谱函数替换总谱 ---
+    # ⚠ 费米能是**共用的**(DOSCAR 的总态密度); 自旋分辨只改"谁的态参与",
+    #   不改 E_F。某个自旋在某些 k 处没有态时, 该 k 处就没有该自旋的费米面
+    #   (权重闸门会把它挡掉) —— 这正是自旋分辨要展示的东西。
+    spin_sel = getattr(args, "spin", "total")
+    if spin_sel != "total":
+        s_idx = 0 if spin_sel == "up" else 1
+        if s_idx not in slice_.a_by_spin:
+            raise ValueError(
+                "npz 里没有自旋 %d 的谱函数(A_spin%d) —— 该文件可能不是磁性算例"
+                % (s_idx, s_idx))
+        slice_ = replace(slice_, a=slice_.a_by_spin[s_idx])
+        print(f"自旋分辨      : 只用自旋 {spin_sel} 的态构造 A(k,E_F); "
+              f"费米能仍是总态密度的 E_F = {slice_.e_f:.6f} eV")
+
     # --- 协变性诊断: 原始谱 vs 对称化后的谱 ---
     if not args.no_covariance:
         ops = primitive_symmetry_ops(prim, symprec=args.symprec)
@@ -1086,15 +1126,20 @@ def cmd_fs(args: argparse.Namespace) -> int:
             extra["fermi_vectors"] = vel["vectors"]
         else:
             print("费米速度: 没有找到过 E_F 的交点")
-    if args.out:
+    out_path = args.out
+    if out_path is None and spin_sel != "total":
+        # 自旋分辨的两次运行默认写到不同文件, 否则后者会覆盖前者
+        out_path = f"FS_spin_{spin_sel}.npz"
+    if out_path:
         np.savez_compressed(
-            args.out,
+            out_path,
             curves=np.concatenate(curves) if curves else np.zeros((0, 2)),
             n_curves=np.array(len(curves)),
             e_f=np.array(slice_.e_f),
             mode=np.array(args.mode),
+            spin=np.array(spin_sel),
             **extra)
-        print(f"已写出 {args.out}")
+        print(f"已写出 {out_path}")
     return 0
 
 
@@ -1320,6 +1365,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_fs.add_argument("--prim", required=True, help="原胞 POSCAR(取点群与倒格矢)")
     p_fs.add_argument("--kz", type=float, default=None,
                       help="取哪一层 kz(分数坐标; 默认中间层)")
+    p_fs.add_argument("--spin", choices=("total", "up", "down"),
+                      default="total",
+                      help="自旋分辨: total = 总谱(默认); up/down = 只用该自旋"
+                           "的态构造 A(k,E) 再提取脊顶(磁性算例才有)")
     p_fs.add_argument("--mode", choices=("crest", "spectral"), default="crest",
                       help="crest = 脊顶(真费米面, 默认); "
                            "spectral = A(k,E_F) 等值线(两壁, 非费米面)")
