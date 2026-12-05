@@ -123,23 +123,23 @@ def build(npz, poscar, out, png=None, ewin=0.48, height=2.6, lang="en"):
     gs = fig.add_gridspec(1, 3, width_ratios=[0.92, 1.0, 1.0], wspace=0.34)
 
     # ---------------- (a) 谱图 ----------------
-    ax = fig.add_subplot(gs[0, 0])
+    ax_a = fig.add_subplot(gs[0, 0])
     kcart = np.column_stack([ks / n1, np.full(len(ks), fy[j0])]) @ b2d
     dist = np.linalg.norm(kcart - kcart[0], axis=1)
     V = line_A[:, i_lo:i_hi + 1]
     # rasterized: 否则 PDF 里是上万个矢量矩形，暗背景上会渲染出网格状的接缝
-    im = ax.pcolormesh(dist, ew[i_lo:i_hi + 1] - e_f, V.T, cmap="magma",
+    im = ax_a.pcolormesh(dist, ew[i_lo:i_hi + 1] - e_f, V.T, cmap="magma",
                        shading="auto", vmin=0.0, vmax=float(np.nanmax(V)),
                        rasterized=True)
-    ax.axhline(0.0, color="w", ls="--", lw=0.9)
+    ax_a.axhline(0.0, color="w", ls="--", lw=0.9)
     for bb in range(be.shape[0]):
         ok = np.isfinite(line_E[bb]) & (np.abs(line_E[bb] - e_f) < ewin)
         if ok.sum() > 2:
-            ax.plot(dist[ok], line_E[bb][ok] - e_f, color="w", lw=0.7,
+            ax_a.plot(dist[ok], line_E[bb][ok] - e_f, color="w", lw=0.7,
                     alpha=0.55)
-    ax.set_xlabel(LBL["cut_x"][lang])
-    ax.set_ylabel(r"$E-E_F$  (eV)")
-    ax.set_title(LBL["a_title"][lang], fontsize=S.FS_TITLE)
+    ax_a.set_xlabel(LBL["cut_x"][lang])
+    ax_a.set_ylabel(r"$E-E_F$  (eV)")
+    ax_a.set_title(LBL["a_title"][lang], fontsize=S.FS_TITLE)
 
     a_line = line_A[:, i_ef]
     lev = 0.5 * float(np.nanmax(a_line))
@@ -158,9 +158,9 @@ def build(npz, poscar, out, png=None, ewin=0.48, height=2.6, lang="en"):
         sgn = np.where(m, line_E[bb] - e_f, sgn)
     x_fs = float(dist[int(np.argmin(np.abs(sgn)))])
     for xc in cross:
-        ax.axvline(xc, color=COLOR_WALL, lw=1.6)
-    ax.axvline(x_fs, color=COLOR_FS, lw=2.0)
-    ax.legend(handles=[
+        ax_a.axvline(xc, color=COLOR_WALL, lw=1.6)
+    ax_a.axvline(x_fs, color=COLOR_FS, lw=2.0)
+    ax_a.legend(handles=[
         plt.Line2D([], [], color=COLOR_WALL, lw=1.6,
                    label=LBL["leg_flank"][lang]),
         plt.Line2D([], [], color=COLOR_FS, lw=2.0,
@@ -170,19 +170,19 @@ def build(npz, poscar, out, png=None, ewin=0.48, height=2.6, lang="en"):
         handlelength=1.4, borderpad=0.3)
 
     # ---------------- (b) A(k,E_F) 等值线 = 两壁 ----------------
-    ax = fig.add_subplot(gs[0, 1])
+    ax_b = fig.add_subplot(gs[0, 1])
     a_ef = a[:, :, i_ef]
     segs = wall_segments(a_ef, fx, fy, b, b2d, lev)
-    ax.add_collection(LineCollection(segs, colors=COLOR_WALL, linewidths=2.0))
-    ax.set_aspect("equal")
-    ax.set_xlim(*lims[0])
-    ax.set_ylim(*lims[1])
-    ax.set_facecolor(BG)
-    ax.add_patch(Polygon(hexv, closed=True, fill=False, edgecolor=COLOR_BZ,
+    ax_b.add_collection(LineCollection(segs, colors=COLOR_WALL, linewidths=2.0))
+    ax_b.set_aspect("equal")
+    ax_b.set_xlim(*lims[0])
+    ax_b.set_ylim(*lims[1])
+    ax_b.set_facecolor(BG)
+    ax_b.add_patch(Polygon(hexv, closed=True, fill=False, edgecolor=COLOR_BZ,
                          lw=0.9, ls="--"))
-    ax.set_xlabel(r"$k_1$  (2$\pi$/Å)")
-    ax.set_ylabel(r"$k_2$  (2$\pi$/Å)")
-    ax.set_title(LBL["b_title"][lang], fontsize=S.FS_TITLE)
+    ax_b.set_xlabel(r"$k_1$  (2$\pi$/Å)")
+    ax_b.set_ylabel(r"$k_2$  (2$\pi$/Å)")
+    ax_b.set_title(LBL["b_title"][lang], fontsize=S.FS_TITLE)
 
     # ---------------- (c) 真费米面 ----------------
     ax = fig.add_subplot(gs[0, 2])
@@ -210,6 +210,19 @@ def build(npz, poscar, out, png=None, ewin=0.48, height=2.6, lang="en"):
     cb.set_label(r"$A(\mathbf{k},E)$", fontsize=S.FS_ANNOT)
     cb.ax.tick_params(labelsize=S.FS_TICK, pad=1)
     cb.outline.set_visible(False)
+
+    # ★ 三个面板**等高**（2026-12-05 用户指出 (a) 太高）：
+    #   (b)(c) 设了 aspect=equal 而数据又是方的 ⇒ matplotlib 把它们压成
+    #   正方形并垂直居中；(a) 是普通 axes，占满整格 ⇒ (a) 成了高瘦长条，
+    #   三个面板肉眼明显不等高。做法：先 draw 一次拿到 (b) 调整后的实际
+    #   位置，再把 (a) 缩到同样的高度并与 (b) 底部对齐；色标跟随 (b)(c)
+    #   的高度与纵向位置（原来它是写死的 0.22/0.46，与面板不对齐）。
+    fig.canvas.draw()
+    pb = ax_b.get_position()
+    pa = ax_a.get_position()
+    ax_a.set_position([pa.x0, pb.y0, pa.width, pb.height])
+    pc = cax.get_position()
+    cax.set_position([pc.x0, pb.y0, pc.width, pb.height])
     S.save(fig, out, png_preview=png)
     plt.close(fig)
     print(f"  两壁在切线上的位置: {np.round(cross, 4)}")
