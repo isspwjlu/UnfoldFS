@@ -19,6 +19,7 @@
 必须先转置:  d["band_e"].T.reshape(-1, n1, n2)(直接 reshape 会把点带搅乱)。
 """
 import argparse
+import copy
 import os
 import sys
 
@@ -43,6 +44,9 @@ plt.rcParams["axes.unicode_minus"] = False
 LBL = {
     "x": {"zh": "$k_1$  (2π/Å)", "en": r"$k_1$  (2$\pi$/Å)"},
     "y": {"zh": "$k_2$  (2π/Å)", "en": r"$k_2$  (2$\pi$/Å)"},
+    # 非六方(通用路径): 坐标是切片平面内的正交分量, 不是倒格矢方向
+    "kx": {"zh": "$k_x$  (2π/Å)", "en": r"$k_x$  (2$\pi$/Å)"},
+    "ky": {"zh": "$k_y$  (2π/Å)", "en": r"$k_y$  (2$\pi$/Å)"},
     "cb": {"zh": "$w/w_{max}$", "en": r"$w/w_{\max}$"},
     "low": {"zh": "Low", "en": "Low"},
     "high": {"zh": "High", "en": "High"},
@@ -57,8 +61,151 @@ def bz_hexagon(b_prim):
     return v[np.argsort(ang)][:, :2]
 
 
-def load(npz_path, kz=None):
+def slice_frame(b_prim):
+    """kz 切片所在平面的正交 2D 基 + 分数→平面坐标的 2×2 矩阵。
+
+    返回 ``(u, v, n, B2)``:
+
+    * ``u, v`` —— 平面内的两个**正交单位**矢量(笛卡尔);
+    * ``n``    —— 平面法向(∝ b1×b2);
+    * ``B2``   —— 分数坐标 (x, y) → 平面坐标的 2×2 矩阵(行向量约定:
+      ``p2 = frac @ B2``), 行 = (b1·u, b1·v) 与 (b2·u, b2·v)。
+
+    ⚠ 六方晶格: 切片平面**就是** xy 平面 ⇒ u = x̂, v = ŷ,
+      B2 = b_prim[:2,:2] ⇒ 与旧的"直接取 xy 分量"**逐位一致**
+      (论文图不受影响)。
+    """
+    b = np.asarray(b_prim, dtype=float)
+    n = np.cross(b[0], b[1])
+    n = n / np.linalg.norm(n)
+    if abs(float(n[2])) > 1.0 - 1e-9:
+        # 切片平面 = xy 平面 ⇒ 用 x̂, ŷ(与旧口径逐位一致)
+        u = np.array([1.0, 0.0, 0.0])
+        v = np.array([0.0, 1.0, 0.0])
+    else:
+        # 斜平面(fcc 就是): u 取 b1 在平面内的分量, v = n × u
+        u = b[0] - float(b[0] @ n) * n
+        u = u / np.linalg.norm(u)
+        v = np.cross(n, u)
+    # ⚠ 布局必须与旧的 ``b2d = b_prim[:2,:2]`` **一致**: 那里的约定是
+    #   ``B2[j][i] = (第 j 个倒格矢)·(第 i 个笛卡尔分量)``
+    #   (cart_x = f1·B2[0,0] + f2·B2[1,0]) ⇒ 行 = 倒格矢, 列 = 分量。
+    B2 = np.array([[float(b[0] @ u), float(b[0] @ v)],
+                   [float(b[1] @ u), float(b[1] @ v)]])
+    return u, v, n, B2
+
+
+def is_hexagonal_2d(b_prim):
+    """切片平面是不是六方的"面内六边形"平面(b1、b2 在 xy 面内且夹角 60°)。
+
+    这种体系的 BZ 截面就是那个精确六边形 ⇒ 直接用 :func:`bz_hexagon`
+    (论文图走这条路, 保证逐位不变)。
+    """
+    b = np.asarray(b_prim, dtype=float)
+    if abs(b[0][2]) > 1e-8 or abs(b[1][2]) > 1e-8:
+        return False
+    l1 = float(np.linalg.norm(b[0]))
+    l2 = float(np.linalg.norm(b[1]))
+    if l1 < 1e-12 or abs(l1 - l2) > 1e-8 * max(l1, l2):
+        return False
+    cosang = float(b[0] @ b[1]) / (l1 * l2)
+    return abs(cosang - 0.5) < 1e-8
+
+
+def bz_slice_polygon(b_prim, u=None, v=None, n=None, rng=2, d=0.0):
+    """第一 BZ 与切片平面的**截面**多边形(任意晶系, 角点精确)。
+
+    第一 BZ = 倒格矢的 Wigner-Seitz 胞: 每个方向上**最短**的倒格矢 g 给出
+    一个面 ``x·g = |g|²/2``。切片平面过原点 ⇒ 面内点满足
+    ``x·g = x·g⊥``(``g⊥ = g − (g·n)n``) ⇒ 每个三维半空间投影成平面内的
+    二维半空间 ``g⊥·p ≤ |g|²/2``。**二维半空间求交**给出截面的凸多边形 ——
+    角点是精确的交点, 不像"采样 + 凸包"那样带伪点。
+
+    ``d`` = 切片平面沿法向 n 到原点的**有符号距离**(默认 0 = 过原点):
+    平面不过原点时 ``x·g = x·g⊥ + d(g·n)`` ⇒ 半空间的常数项要跟着改,
+    否则画出来的 BZ 边界与实际切片对不上(MP 网格没有 kz = 0 的层 ⇒ 切片
+    一般偏心)。
+
+    ⚠ 六方晶格的第一 BZ 是六棱柱: z=0 截面就是那个六边形 ⇒ 本函数对六方
+      与 :func:`bz_hexagon` 等价(实测最大差 ~1e-15); 论文图仍走
+      :func:`bz_hexagon`(逐位不变)。
+
+    返回 (N,2) 多边形顶点(切片平面内的笛卡尔坐标, 2π/Å)。
+    """
+    b = np.asarray(b_prim, dtype=float)
+    if u is None or v is None or n is None:
+        u, v, n, _ = slice_frame(b)
+    n = np.asarray(n, dtype=float)
+    n = n / np.linalg.norm(n)
+    d = float(d)
+
+    # 同方向的倒格矢只保留**最短**的: WS 胞的面位置由该方向最短的矢量给出
+    groups = {}
+    for i in range(-rng, rng + 1):
+        for j in range(-rng, rng + 1):
+            for k in range(-rng, rng + 1):
+                if i == 0 and j == 0 and k == 0:
+                    continue
+                g = i * b[0] + j * b[1] + k * b[2]
+                ln = float(np.linalg.norm(g))
+                if ln < 1e-12:
+                    continue
+                # ⚠ 方向键必须**带符号**: g 与 −g 是 WS 胞的**两个对面**
+                #   (x·g ≤ |g|²/2 与 x·(−g) ≤ |g|²/2), 用 abs() 会把它们并成
+                #   一个 ⇒ 少一半的面 ⇒ 截面多边形完全错。
+                #   同一方向(g 与 2g)才只需保留**最短**的。
+                key = tuple(np.round(g / ln, 6))
+                if key not in groups or ln < groups[key][0]:
+                    groups[key] = (ln, g)
+    normals, offsets = [], []
+    for _, g in groups.values():
+        gp = g - float(g @ n) * n
+        if np.linalg.norm(gp) < 1e-9 * np.linalg.norm(g):
+            continue          # 与切片平面平行 ⇒ 对截面无约束(直接丢掉)
+        # 投影到平面的 2D 正交基(u, v)上 ⇒ 平面内的二维法向
+        normals.append([float(gp @ u), float(gp @ v)])
+        # 平面偏心 d ⇒ 常数项变成 |g|²/2 − d(g·n)
+        offsets.append(-0.5 * float(g @ g) + d * float(g @ n))
+    if not normals:
+        raise ValueError("第一 BZ 的截面是空的: 检查倒格矢")
+    from scipy.spatial import HalfspaceIntersection
+    # scipy 的约定: 每**行**一个半空间 [A; b] ⇒ g⊥·p − |g|²/2 ≤ 0
+    hs = np.column_stack([np.asarray(normals), np.asarray(offsets)])
+    try:
+        inter = HalfspaceIntersection(hs, np.zeros(2))
+    except Exception:
+        inter = HalfspaceIntersection(hs, np.zeros(2), qhull_options="QJ")
+    pts = np.asarray(inter.intersections, dtype=float)
+    ang = np.arctan2(pts[:, 1], pts[:, 0])
+    return pts[np.argsort(ang)]
+
+
+def project_to_plane(pts3d, b_prim, normal=None):
+    """把 3D 笛卡尔点投影到 kz 切片所在平面(无畸变)的 2D 坐标。
+
+    kz 切片的分数坐标 (x, y) 在实空间一般不是平面(fcc 就是斜的) ⇒ 直接取
+    xy 投影会畸变。正确做法是投影到**垂直于该平面**的两个正交基上
+    (见 :func:`slice_frame`)。
+
+    对六方晶格基是 x̂、ŷ ⇒ 与旧的 xy 投影**逐位一致**。
+    """
+    b = np.asarray(b_prim, dtype=float)
+    if normal is None:
+        u, v, _, _ = slice_frame(b)
+    else:
+        n = np.asarray(normal, dtype=float)
+        n = n / np.linalg.norm(n)
+        u = b[0] - float(b[0] @ n) * n
+        u = u / np.linalg.norm(u)
+        v = np.cross(n, u)
+    P = np.asarray(pts3d, dtype=float)
+    return np.column_stack([P @ u, P @ v])
+
+
+def load(npz_path, kz=None, spin=None):
     """读 A(k,E).npz, 取**指定 kz 层**的 kx-ky 切片。
+
+    ``spin``: ``None`` = 总谱; ``0``/``1`` = 自旋分辨谱(磁性算例)。
 
     kz 用**分数坐标**(沿 c 的倒格矢为单位, 1.0 = 2π/c)。网格点序
     i1·n2·n3 + i2·n3 + i3(见 unfoldfs/expand.py::_grid_indices)。
@@ -80,6 +227,12 @@ def load(npz_path, kz=None):
     bw = d["band_w"][sel].T.reshape(-1, n1, n2)
     va = d["valid"][sel].T.reshape(-1, n1, n2)
     a = d["A"][sel].reshape(n1, n2, -1)
+    if spin is not None:
+        key = "A_spin%d" % int(spin)
+        if key not in d.files:
+            raise SystemExit("npz 里没有 %s —— 该文件可能不是磁性算例的输出"
+                             % key)
+        a = d[key][sel].reshape(n1, n2, -1)
     return dict(n1=n1, n2=n2, fx=fx, fy=fy, be=be, bw=bw, va=va, a=a,
                 e_grid=d["e_grid"], e_f=float(d["ef"]), sigma=float(d["sigma"]),
                 fz=fz, kz_used=float(fz[k3]), n3=n3)
@@ -101,8 +254,28 @@ def split_paths(cs):
     return out
 
 
-def fold_to_bz(cart, b1, b2):
-    """把每个顶点折回第一 BZ(倒格矢的 Voronoi 胞 = 六边形 BZ)"""
+def fold_to_bz(cart, b1, b2, b3d=None):
+    """把每个顶点折回第一 BZ(倒格矢的 Voronoi 胞)。
+
+    ``b3d`` 给出完整 3D 倒格矢时按 **3D Wigner-Seitz** 折叠(三个方向都试
+    整数平移)。kz 切片的分数坐标在实空间一般**不是**平面(fcc 就是斜的)
+    ⇒ 只用面内两个倒格矢折叠, 折回的不是第一 BZ。
+    对六方晶格 b1、b2 的 z 分量为 0 ⇒ 3D 折叠与 2D 折叠**逐位一致**。
+    """
+    cart = np.asarray(cart, dtype=float)
+    if b3d is not None and np.asarray(b3d).shape[0] == 3:
+        b3 = np.asarray(b3d, dtype=float)
+        best = np.zeros_like(cart)
+        bestd = np.full(cart.shape[0], np.inf)
+        for i in range(-2, 3):
+            for j in range(-2, 3):
+                for k in range(-2, 3):
+                    shift = i * b3[0] + j * b3[1] + k * b3[2]
+                    dd = np.linalg.norm(cart - shift[None, :], axis=1)
+                    m = dd < bestd
+                    bestd = np.where(m, dd, bestd)
+                    best[m] = shift
+        return cart - best
     best = np.zeros_like(cart)
     bestd = np.full(cart.shape[0], np.inf)
     for i in range(-2, 3):
@@ -115,7 +288,7 @@ def fold_to_bz(cart, b1, b2):
     return cart - best
 
 
-def zero_contours(field2d, fx, fy, b2d, b1, b2):
+def zero_contours(field2d, fx, fy, b2d, b1, b2, b3d=None, b_map=None):
     """标量场的零等值线 -> 折回第一 BZ 的曲线列表(笛卡尔)。
 
     ⚠ 必须用**逐点**的 Voronoi 折叠(`fold_to_bz`), 不能改成"按段整体平移":
@@ -133,10 +306,23 @@ def zero_contours(field2d, fx, fy, b2d, b1, b2):
     paths = split_paths(cs)
     plt.close(fig)
     out = []
+    b_map = b2d if b_map is None else b_map
     for p in paths:
-        cart = np.asarray(p) @ b2d
-        out.append(fold_to_bz(cart, b1, b2))
+        cart = np.asarray(p) @ b_map
+        out.append(fold_to_bz(cart, b1, b2, b3d=b3d))
     return out
+
+
+def _fold_project(curves, proj=None):
+    """把零等值线(已折回第一 BZ)再投影到切片平面。
+
+    通用路径里零等值线先在 **3D** 里折回(3D Wigner-Seitz), 再投影到切片的
+    2D 正交基上 —— 直接取 xy 分量会畸变(fcc 的切片是斜的)。
+    ``proj is None`` ⇒ 原样返回(旧口径, 论文图走这条)。
+    """
+    if proj is None:
+        return curves
+    return [proj(np.asarray(c, dtype=float)) for c in curves]
 
 
 def split_at_jumps(curve, factor=3.0):
@@ -261,7 +447,7 @@ def sample_equiv(field, cart_pts, b2d, sigma_cells, rmax=3.0):
     return np.where(den > 0, num / np.where(den > 0, den, 1.0), np.nan)
 
 
-def symmetrize(field, ops, n1, n2):
+def symmetrize(field, ops, n1, n2, keep=None):
     """按原胞完整点群做轨道平均(与工具对 A(k,E) 同口径)。
 
     反折叠的逐带权重不协变(同一轨道上对称相关点给出不同权重)⇒ 必须平均,
@@ -274,6 +460,10 @@ def symmetrize(field, ops, n1, n2):
       结果保持 NaN(而不是 0)。这对含 NaN 的场(脊顶能量场在没有局域极大的
       地方是 NaN)是关键: 写成 0 会把"没有峰"当成"峰在 E=0", 随后被闸门
       整片删掉 ⇒ 曲线全消失(实测 1T-TaS2 单层直接变 0 段)。
+
+    ``keep``: 可选的布尔掩码, 只用其中一部分操作。斜切片(fcc)只有
+      **保持该切片平面**的操作才适用 —— 把别的平面上的点混进来等于
+      把不同 kz 的信息平均掉。
     """
     if not len(ops):
         return field
@@ -284,7 +474,8 @@ def symmetrize(field, ops, n1, n2):
     out = np.zeros_like(field)
     cnt = np.zeros_like(field)
     vals = field.ravel()
-    for r in ops:
+    sel = ops if keep is None else np.asarray(ops)[np.asarray(keep, dtype=bool)]
+    for r in sel:
         f2 = frac @ rotation_inverse(r)
         i2 = np.rint(f2[:, 0] * n1).astype(int) % n1
         j2 = np.rint(f2[:, 1] * n2).astype(int) % n2
@@ -299,7 +490,14 @@ def get_ops(prim, symprec=1e-4):
     """原胞的完整点群(spglib)"""
     import spglib
     sp = {"Ta": 73, "S": 16, "Nb": 41, "Se": 34}
-    numbers = [sp[s] for s in prim.species]
+    try:
+        numbers = [sp[s] for s in prim.species]
+    except KeyError:
+        # 表里没有的元素: spglib 只要求**不同元素用不同整数**(不需要真实
+        # 序数)⇒ 按出现顺序编号即可(与 unfoldfs.geometry._species_ids 同口径)
+        uniq = sorted(set(prim.species))
+        idx = {s: i + 1 for i, s in enumerate(uniq)}
+        numbers = [idx[s] for s in prim.species]
     ds = spglib.get_symmetry_dataset((prim.lattice, prim.positions, numbers),
                                     symprec=symprec)
     keep = [i for i, r in enumerate(ds.rotations)
@@ -384,8 +582,20 @@ def wrap_text(text, width=52):
     return chr(10).join(textwrap.wrap(text, width))
 
 
-def panel_data(path, b_prim, b2d, b1, b2, ops, args):
+def panel_data(path, b_prim, b2d, b1, b2, ops, args, geom=None):
     """一个面板要画的东西 -> (segs, wts, kz_info)
+
+    ``geom`` —— 任意晶系的几何(缺省 = 旧口径, **论文图走这条, 逐位不变**):
+
+    * ``B2``    —— 切片平面内的 2×2 倒格矢基(分数坐标 → 平面坐标);
+    * ``b3d``   —— 完整 3D 倒格矢(做 **3D Wigner-Seitz 折叠**用);
+    * ``b_map`` —— 分数 (x, y) → 3D 笛卡尔的映射(2×3);
+    * ``proj``  —— 3D 笛卡尔 → 平面 2D 坐标的投影;
+    * ``keep``  —— 允许做轨道平均的操作掩码(只保留**保持切片平面**的操作)。
+
+    斜切片(fcc 这类)的分数坐标切片在实空间**不是**平面 ⇒ 只用面内两个
+    倒格矢折叠会折回错误的区域, 画出来的费米面也不对称 ⇒ 通用路径必须
+    用 3D 折叠 + 正交投影。
 
     ``args.refine = N``: 在原网格上算出脊顶能量场之后, 用**协变高斯插值**
     (``sample_equiv``) 把它重建到 N×N 的细网格上再提等值线。
@@ -397,7 +607,26 @@ def panel_data(path, b_prim, b2d, b1, b2, ops, args):
     ⚠ 在**网格够细**时不要用: 96×96 的算例上插值会引入 ~0.24 个网格间距的
       系统偏移(核宽 ~1 格 ⇒ 把脊抹平), 比不插值更差。
     """
-    d = load(path.strip(), getattr(args, "kz", None))
+    g = {"B2": b2d, "b3d": None, "b_map": b2d, "proj": None, "keep": None}
+    if geom:
+        g.update(geom)
+    b2u = np.asarray(g["B2"], dtype=float)
+    spin = getattr(args, "spin", None)
+    spin = None if spin in (None, "", "total") else int(spin)
+    d = load(path.strip(), getattr(args, "kz", None), spin=spin)
+    if g["keep"] == "auto":
+        # 只有**保持切片平面**的点群操作才能用于轨道平均:
+        # R 的第三列必须是 ±e3(把面外方向 e3 映到自身或反号)。
+        # 反号只在切片位于 z ≡ 0 时才把切片映到自身 ⇒ 此时才允许。
+        zc = float(d["kz_used"]) - round(float(d["kz_used"]))
+        keep = []
+        for r in np.asarray(ops):
+            col = r[:, 2]
+            ok = (abs(float(col[0])) < 1e-8 and abs(float(col[1])) < 1e-8
+                  and (abs(float(col[2]) - 1.0) < 1e-8
+                       or (abs(zc) < 1e-6 and abs(float(col[2]) + 1.0) < 1e-8)))
+            keep.append(ok)
+        g["keep"] = np.asarray(keep, dtype=bool)
     n1, n2, fx, fy = d["n1"], d["n2"], d["fx"], d["fy"]
     e_f = d["e_f"]
     if args.method == "peak":
@@ -410,29 +639,36 @@ def panel_data(path, b_prim, b2d, b1, b2, ops, args):
             #   (实测体相 1T-TaS2: 54 个断点, 全在 |k|=0.25)。
             #   平均后腰处的 E* 归零 ⇒ 曲线连续(这正是"轨道平均恢复协变性"
             #   在画费米面时的那一步)。
-            e_star = symmetrize(e_star, ops, n1, n2)
+            e_star = symmetrize(e_star, ops, n1, n2, keep=g["keep"])
         wfield = weight_at_peak(d["be"], d["bw"], d["va"], e_star)
         if not args.no_sym:
-            wfield = symmetrize(wfield, ops, n1, n2)
+            wfield = symmetrize(wfield, ops, n1, n2, keep=g["keep"])
         if args.blur > 0:
             # 笛卡尔等距模糊: 抹平"主峰在副本之间跳变"造成的折角,
             # 同时保持点群协变(笛卡尔核 ⇒ 严格对称)
-            e_star = blur_cartesian(e_star, b2d, args.blur)
+            e_star = blur_cartesian(e_star, b2u, args.blur)
         i_ef = int(np.argmin(np.abs(d["e_grid"] - e_f)))
+        if getattr(args, "gate_first", False):
+            # ⚠ **先**在原网格上过权重闸门, 再插值: 否则"这一带根本没有态"
+            #   的区域会被插值抹出**假的**费米面(磁性少数自旋通道就是这种:
+            #   E_F 处几乎没有态, 插值后会凭空出现一圈轮廓)。
+            a0 = d["a"][:, :, i_ef]
+            e_star = np.where(a0 >= args.wmin * float(np.nanmax(a0)),
+                              e_star, np.nan)
         a_ef = d["a"][:, :, i_ef]
         refine = int(getattr(args, "refine", 0) or 0)
         if refine > n1:
             # 重建到细网格(分数坐标居中, 周期延拓由 sample_equiv 处理)
             fxf = (np.arange(refine) + 0.5) / refine - 0.5
             F1, F2 = np.meshgrid(fxf, fxf, indexing="ij")
-            cart = np.stack([F1 * b2d[0, 0] + F2 * b2d[1, 0],
-                             F1 * b2d[0, 1] + F2 * b2d[1, 1]],
+            cart = np.stack([F1 * b2u[0, 0] + F2 * b2u[1, 0],
+                             F1 * b2u[0, 1] + F2 * b2u[1, 1]],
                             axis=-1).reshape(-1, 2)
-            e_star = sample_equiv(e_star, cart, b2d,
+            e_star = sample_equiv(e_star, cart, b2u,
                                   args.sigma_cells).reshape(refine, refine)
-            wfield = sample_equiv(wfield, cart, b2d,
+            wfield = sample_equiv(wfield, cart, b2u,
                                   args.sigma_cells).reshape(refine, refine)
-            a_ef = sample_equiv(a_ef, cart, b2d,
+            a_ef = sample_equiv(a_ef, cart, b2u,
                                 args.sigma_cells).reshape(refine, refine)
             fx = fy = fxf
         # 只保留"峰就在 E_F 附近"的区域: 远处本来就不该有曲线
@@ -442,7 +678,9 @@ def panel_data(path, b_prim, b2d, b1, b2, ops, args):
         keep = a_ef >= args.wmin * float(np.nanmax(a_ef))
         e_gate = np.where(keep, e_gate, np.nan)
         curves = [(c, None) for c in
-                  zero_contours(e_gate - e_f, fx, fy, b2d, b1, b2)]
+                  _fold_project(zero_contours(e_gate - e_f, fx, fy, b2u, b1, b2,
+                                             b3d=g["b3d"], b_map=g["b_map"]),
+                                g["proj"])]
     else:
         wfield = None
         curves = []
@@ -451,7 +689,9 @@ def panel_data(path, b_prim, b2d, b1, b2, ops, args):
                          d["be"][b_i] - e_f, np.nan)
             if not np.isfinite(S).any():
                 continue
-            for c in zero_contours(S, fx, fy, b2d, b1, b2):
+            for c in _fold_project(zero_contours(S, fx, fy, b2u, b1, b2,
+                                                 b3d=g["b3d"], b_map=g["b_map"]),
+                                   g["proj"]):
                 curves.append((c, b_i))
     segs, wts = [], []
     for curve, b_i in curves:
@@ -462,13 +702,14 @@ def panel_data(path, b_prim, b2d, b1, b2, ops, args):
             mid = 0.5 * (piece[:-1] + piece[1:])
             for k in range(len(piece) - 1):
                 segs.append(piece[k:k + 2])
-            wts.extend(sample_equiv(wfield_use, mid, b2d,
+            wts.extend(sample_equiv(wfield_use, mid, b2u,
                                     args.sigma_cells).tolist())
     return segs, (np.asarray(wts) if wts else np.zeros(0)), \
         dict(kz=float(d["kz_used"]), n3=int(d["n3"]))
 
 
-def draw_panel(ax, segs, wts, blue, title, hexv, lims, args):
+def draw_panel(ax, segs, wts, blue, title, hexv, lims, args,
+              xlab=None, ylab=None):
     if blue:
         lc = LineCollection(segs, colors=(0.12, 0.25, 0.95),
                             linewidths=args.lw)
@@ -476,7 +717,7 @@ def draw_panel(ax, segs, wts, blue, title, hexv, lims, args):
         lc = LineCollection(
             segs, cmap="jet", linewidths=args.lw,
             norm=Normalize(0.0, float(wts.max()) if wts.size else 1.0))
-        lc.set_array(wts)
+    lc.set_array(wts)
     ax.add_collection(lc)
     ax.set_aspect("equal")
     ax.set_xlim(*lims[0])
@@ -484,8 +725,8 @@ def draw_panel(ax, segs, wts, blue, title, hexv, lims, args):
     ax.set_facecolor((0.02, 0.03, 0.35))
     ax.add_patch(Polygon(hexv, closed=True, fill=False,
                           edgecolor="crimson", lw=1.4, ls="--"))
-    ax.set_xlabel(LBL["x"][args.lang])
-    ax.set_ylabel(LBL["y"][args.lang])
+    ax.set_xlabel(xlab if xlab is not None else LBL["x"][args.lang])
+    ax.set_ylabel(ylab if ylab is not None else LBL["y"][args.lang])
     ax.set_title(title, fontsize=11)
     ax.tick_params(labelsize=8)
 
@@ -536,29 +777,75 @@ def main():
                     help="图内固定文字的语言(标题/注释由 --titles/--suptitle 给)")
     ap.add_argument("--kz", type=float, default=None,
                     help="要画的 kz 切片(分数坐标, 1.0 = 2π/c); 默认中间那层")
+    ap.add_argument("--spin", choices=["total", "0", "1"], default="total",
+                    help="磁性算例: total=总谱, 0/1=自旋分辨(需 npz 里有 A_spinN)")
+    ap.add_argument("--nearest", action="store_true",
+                    help="主峰取窗口内**离 E_F 最近**的局域极大(嵌套体系更跟得住)")
+    ap.add_argument("--refine", type=int, default=0,
+                    help="在原网格上算出脊顶场后, 用协变高斯插值重建到 "
+                         "N×N 细网格再提等值线(网格太粗时用; 够细时别用)")
+    ap.add_argument("--gate-first", action="store_true",
+                    help="先在原网格上过权重闸门再插值(避免把'没有态'的区域"
+                         "插值出假费米面)")
     args = ap.parse_args()
 
     prim = read_poscar(args.prim)
     b_prim = np.asarray(reciprocal(prim.lattice))
     b1, b2 = b_prim[0][:2], b_prim[1][:2]
     b2d = b_prim[:2, :2]
-    hexv = bz_hexagon(b_prim)
+    ops, _ = get_ops(prim)
+    u, v, nrm, B2 = slice_frame(b_prim)
+    if is_hexagonal_2d(b_prim):
+        # 六方(论文图的老口径): BZ 截面就是那个精确六边形, 逐位不变
+        hexv = bz_hexagon(b_prim)
+        geom = None
+        xlab, ylab = LBL["x"][args.lang], LBL["y"][args.lang]
+    else:
+        # 任意晶系: BZ 截面 = 三维 WS 胞 ∩ 切片平面(角点精确),
+        # 折叠用 3D Wigner-Seitz, 画在切片的 2D 正交基上(无畸变)
+        # 切片默认取**分数 z ≡ 0 最近**的一层(BZ 中心平面): MP 网格没有
+        # kz = 0 的层, 取"中间那层"会切在偏心处(对 fcc 是 Z 点附近),
+        # 而费米面的主要结构在 Γ 附近。
+        first_npz = args.npz.split(";" if ";" in args.npz else ",")[0]
+        first_npz = first_npz.strip().split("#")[0]
+        if args.kz is None:
+            fz0 = np.unique(np.round(np.load(first_npz)["k_frac"][:, 2], 12))
+            zc0 = fz0 - np.round(fz0)
+            args.kz = float(fz0[int(np.argmin(np.abs(zc0)))])
+        z0 = float(args.kz)
+        d = z0 * float(b_prim[2] @ nrm)      # 切片平面沿法向的偏移
+        hexv = bz_slice_polygon(b_prim, u, v, nrm, d=d)
+        geom = dict(B2=B2, b3d=b_prim, b_map=b_prim[:2],
+                    proj=lambda c: project_to_plane(c, b_prim), keep="auto")
+        xlab, ylab = LBL["kx"][args.lang], LBL["ky"][args.lang]
+        print("晶系: 非六方 ⇒ 用通用路径(3D 折叠 + 切片平面正交基); "
+              "BZ 截面 %d 边形; 切片 kz = %.4f (面内偏心 d = %.4f)"
+              % (len(hexv), z0, d))
     hx0, hx1 = hexv[:, 0].min(), hexv[:, 0].max()
     hy0, hy1 = hexv[:, 1].min(), hexv[:, 1].max()
     mx, my = 0.06 * (hx1 - hx0), 0.06 * (hy1 - hy0)
     lims = ((hx0 - mx, hx1 + mx), (hy0 - my, hy1 + my))
     blue_panels = {int(x) for x in args.blue_panels.split(",") if x.strip() != ""}
-    ops, _ = get_ops(prim)
 
-    paths = args.npz.split(",")
+    # 面板分隔符: 默认逗号; 文件名里带逗号时(如 "A(k,E).npz")用分号
+    sep = ";" if ";" in args.npz else ","
+    paths = args.npz.split(sep)
     titles = args.titles.split(",")
+    # 每个面板可以用 "路径#自旋" 指定自旋(total / 0 / 1); 不带则用 --spin
+    specs = [p.strip() for p in paths]
+    paths = [s.split("#")[0] for s in specs]
+    spins = [s.split("#")[1] if "#" in s else args.spin for s in specs]
     n = len(paths)
     fig, axes = plt.subplots(1, n, figsize=(5.6 * n, 5.8), squeeze=False)
     axes = axes[0]
-    for i, (path, title) in enumerate(zip(paths, titles)):
-        segs, wts, kzinfo = panel_data(path, b_prim, b2d, b1, b2, ops, args)
+    for i, (path, title, sp) in enumerate(zip(paths, titles, spins)):
+        args_i = copy.copy(args)
+        args_i.spin = sp
+        segs, wts, kzinfo = panel_data(path, b_prim, b2d, b1, b2, ops, args_i,
+                                        geom=geom)
         draw_panel(axes[i], segs, wts, i in blue_panels,
-                   f"({chr(ord('a') + i)}) {title.strip()}", hexv, lims, args)
+                   f"({chr(ord('a') + i)}) {title.strip()}", hexv, lims, args,
+                   xlab=xlab, ylab=ylab)
         print(f"{title.strip()}: {len(segs)} 段; 权重 中位 "
               f"{np.median(wts) if wts.size else 0:.4f} max "
               f"{wts.max() if wts.size else 0:.4f}"
@@ -567,7 +854,8 @@ def main():
             os.makedirs(args.split_dir, exist_ok=True)
             f1, a1 = plt.subplots(figsize=(6.4, 6.6))
             draw_panel(a1, segs, wts, i in blue_panels,
-                       f"({chr(ord('a') + i)}) {title.strip()}", hexv, lims, args)
+                       f"({chr(ord('a') + i)}) {title.strip()}", hexv, lims, args,
+                       xlab=xlab, ylab=ylab)
             if i not in blue_panels:
                 add_colorbar(f1, [0.90, 0.16, 0.016, 0.52], args.lang)
                 f1.subplots_adjust(left=0.12, right=0.85, top=0.88, bottom=0.10)
