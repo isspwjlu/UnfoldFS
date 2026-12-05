@@ -1043,10 +1043,14 @@ def cmd_fs(args: argparse.Namespace) -> int:
               "**不是费米面**; 仅用于复现"
               "社区惯用画法。", file=sys.stderr)
         curves = spectral_curves(slice_.a_ef, slice_.fx, slice_.fy, b2d,
-                                 b_prim[0][:2], b_prim[1][:2])
+                                 b_prim[0][:2], b_prim[1][:2],
+                                 b3d=np.asarray(b_prim),
+                                 b_map=np.asarray(b_prim)[:2])
     else:
         curves = crest_curves(crest - slice_.e_f, slice_.fx, slice_.fy, b2d,
-                              b_prim[0][:2], b_prim[1][:2])
+                              b_prim[0][:2], b_prim[1][:2],
+                              b3d=np.asarray(b_prim),
+                              b_map=np.asarray(b_prim)[:2])
         finite = np.isfinite(crest)
         n_ok = int(finite.sum())
         print(f"脊顶场: {n_ok} / {crest.size} 个 k 通过"
@@ -1062,7 +1066,9 @@ def cmd_fs(args: argparse.Namespace) -> int:
         return 1
     # 论文里的"过 E_F 的带相对 E_F 的偏移"：在**提取出的曲线**上逐顶点找
     # 能量最接近 E_F 的有效带（脊顶上它 ~ 网格残差, 等值面(两壁)上它 ~ 0.07 eV）。
-    b_inv = np.linalg.inv(b2d)
+    # 曲线顶点是 **3D 笛卡尔**(折回第一 BZ 后) ⇒ 分数坐标换算用完整的
+    # 3×3 倒格矢逆(用 2×2 会维度不匹配; 对六方两者等价)
+    b_inv = np.linalg.inv(np.asarray(b_prim))
     fx_arr = np.asarray(slice_.fx, dtype=float)
     fy_arr = np.asarray(slice_.fy, dtype=float)
     dfx = float(fx_arr[1] - fx_arr[0]) if slice_.n1 > 1 else 1.0
@@ -1072,6 +1078,7 @@ def cmd_fs(args: argparse.Namespace) -> int:
     offs: List[np.ndarray] = []
     for c in curves:
         kf = (np.asarray(c, dtype=float) @ b_inv) % 1.0
+        kf = kf[:, :2] if kf.ndim == 2 and kf.shape[1] >= 2 else kf
         ii = np.rint((kf[:, 0] - fx_arr[0]) / dfx).astype(int) % slice_.n1
         jj = np.rint((kf[:, 1] - fy_arr[0]) / dfy).astype(int) % slice_.n2
         be = band_e_all[:, ii, jj]
@@ -1154,9 +1161,13 @@ def cmd_fs(args: argparse.Namespace) -> int:
         # 自旋分辨的两次运行默认写到不同文件, 否则后者会覆盖前者
         out_path = f"FS_spin_{spin_sel}.npz"
     if out_path:
+        all_c = np.concatenate(curves) if curves else np.zeros((0, 3))
+        # 3D 顶点(折回第一 BZ 后)与 xy 投影。六方等"kz 切片就是面内平面"的
+        # 体系里两者相同; fcc 这类切片是斜的 ⇒ 投影会畸变, 3D 顶点才是对的。
         np.savez_compressed(
             out_path,
-            curves=np.concatenate(curves) if curves else np.zeros((0, 2)),
+            curves=all_c[:, :2] if all_c.size else all_c,
+            curves3d=all_c,
             n_curves=np.array(len(curves)),
             e_f=np.array(slice_.e_f),
             mode=np.array(args.mode),

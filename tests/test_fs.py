@@ -367,8 +367,10 @@ def test_crest_field_blur_smooths_the_jump_between_bands():
     a = np.exp(-d * d / (2 * 0.06 ** 2))
     raw = crest_field(a, e_grid, 0.0, 0.06, max_shift=1.0,
                       min_weight_frac=0.0, b2d=b2d, blur_cells=0.0)
+    # blur_cells 的单位是**网格格**(不是倒格矢长度): 核要跨几个格才能把
+    # 换带处的阶跃摊成斜坡 ⇒ 取 3.0
     blurred = crest_field(a, e_grid, 0.0, 0.06, max_shift=1.0,
-                          min_weight_frac=0.0, b2d=b2d, blur_cells=1.0)
+                          min_weight_frac=0.0, b2d=b2d, blur_cells=3.0)
 
     def _max_grad(f):
         return float(np.nanmax(np.abs(np.gradient(np.nan_to_num(f, nan=0.0),

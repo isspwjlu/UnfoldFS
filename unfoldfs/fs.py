@@ -216,7 +216,8 @@ def crest_field(a: np.ndarray, e_grid: np.ndarray, e_f: float, sigma: float,
 
 def crest_curves(field: np.ndarray, fx: np.ndarray, fy: np.ndarray,
                  b2d: np.ndarray, b1: np.ndarray, b2: np.ndarray,
-                 *, level: float = 0.0) -> List[np.ndarray]:
+                 *, level: float = 0.0, b3d: Optional[np.ndarray] = None,
+                 b_map: Optional[np.ndarray] = None) -> List[np.ndarray]:
     """标量场的等值线 -> 折回第一 BZ 的曲线列表(每条是 (n,2) 的笛卡尔坐标)。
 
     ``field`` 是 E*(k) − E_F(零等值线 = 脊顶); 传别的场可取别的等值线。
@@ -224,12 +225,15 @@ def crest_curves(field: np.ndarray, fx: np.ndarray, fy: np.ndarray,
 
     ⚠ 需要 matplotlib(``pip install 'unfoldfs[plot]'``)。
     """
-    return _contours(field, fx, fy, b2d, b1, b2, levels=[level])
+    return _contours(field, fx, fy, b2d, b1, b2, levels=[level],
+                     b3d=b3d, b_map=b_map)
 
 
 def spectral_curves(a_ef: np.ndarray, fx: np.ndarray, fy: np.ndarray,
                     b2d: np.ndarray, b1: np.ndarray, b2: np.ndarray,
-                    *, level: Optional[float] = None) -> List[np.ndarray]:
+                    *, level: Optional[float] = None,
+                    b3d: Optional[np.ndarray] = None,
+                    b_map: Optional[np.ndarray] = None) -> List[np.ndarray]:
     """A(k,E_F) 的等值线 —— **两壁**, 不是费米面。
 
     ``level`` 默认取场的最大值的一半(社区惯用的做法)。⚠ 这条曲线与
@@ -239,12 +243,15 @@ def spectral_curves(a_ef: np.ndarray, fx: np.ndarray, fy: np.ndarray,
     if level is None:
         finite = field[np.isfinite(field)]
         level = 0.5 * float(np.nanmax(finite)) if finite.size else 0.0
-    return _contours(field, fx, fy, b2d, b1, b2, levels=[float(level)])
+    return _contours(field, fx, fy, b2d, b1, b2, levels=[float(level)],
+                     b3d=b3d, b_map=b_map)
 
 
 def _contours(field: np.ndarray, fx: np.ndarray, fy: np.ndarray,
               b2d: np.ndarray, b1: np.ndarray, b2: np.ndarray,
-              *, levels: Sequence[float]) -> List[np.ndarray]:
+              *, levels: Sequence[float],
+              b3d: Optional[np.ndarray] = None,
+              b_map: Optional[np.ndarray] = None) -> List[np.ndarray]:
     """等值线提取(3×3 平铺 → 取等值线 → 折回第一 BZ)。
 
     平铺是必须的: 否则边界处的等值线会被截断。
@@ -265,19 +272,24 @@ def _contours(field: np.ndarray, fx: np.ndarray, fy: np.ndarray,
     cs = ax.contour(gx, gy, tile, levels=list(levels))
     plt.close(fig)
 
+    # 顶点映射: 分数 (x, y) -> 笛卡尔。默认用 b2d(2×2 或 2×3);
+    # 给出 b_map(2×3, 原胞倒格矢的前两行)时用它 ⇒ 顶点带 z 分量,
+    # 对 fcc 这才是正确的(kz=0 的分数切片在实空间是斜的)。
+    b_use = b_map if b_map is not None else b2d
+
     out: List[np.ndarray] = []
     for path in cs.get_paths():
         verts, codes = path.vertices, path.codes
         if codes is None:
             if len(verts) > 1:
                 out.extend(_split_jumps(
-                    fold_to_bz(np.asarray(verts) @ b2d, b1, b2)))
+                    fold_to_bz(np.asarray(verts) @ b_use, b1, b2, b3d=b3d)))
             continue
         starts = list(np.nonzero(codes == 1)[0]) + [len(verts)]
         for s0, s1 in zip(starts[:-1], starts[1:]):
             if s1 - s0 > 1:
                 out.extend(_split_jumps(
-                    fold_to_bz(np.asarray(verts[s0:s1]) @ b2d, b1, b2)))
+                    fold_to_bz(np.asarray(verts[s0:s1]) @ b_use, b1, b2, b3d=b3d)))
     return out
 
 
@@ -306,9 +318,31 @@ def _split_jumps(curve: np.ndarray, factor: float = 3.0) -> List[np.ndarray]:
     return pieces
 
 
-def fold_to_bz(cart: np.ndarray, b1: np.ndarray, b2: np.ndarray) -> np.ndarray:
-    """把每个顶点折回第一 BZ(倒格矢的 Voronoi 胞, 对六边形晶格即六边形)。"""
+def fold_to_bz(cart: np.ndarray, b1: np.ndarray, b2: np.ndarray,
+               b3d: Optional[np.ndarray] = None) -> np.ndarray:
+    """把每个顶点折回第一 BZ(倒格矢的 Voronoi 胞, 对六边形晶格即六边形)。
+
+    ``b3d`` 给出完整 3D 倒格矢时, 折叠按 **3D Wigner-Seitz** 做: 对每个
+    点找使它最近的整数平移(三个方向都试)。
+
+    ⚠ **为什么需要 3D**: kz=0 的分数坐标切片在实空间一般**不是**一个平面
+    (fcc 就是斜的) ⇒ 只用面内两个倒格矢折叠, 折回的不是第一 BZ。
+    对六方晶格 b1、b2 的 z 分量为 0 ⇒ 3D 折叠与 2D 折叠**逐位一致**。
+    """
     cart = np.asarray(cart, dtype=float)
+    if b3d is not None and np.asarray(b3d).shape[0] == 3:
+        b3 = np.asarray(b3d, dtype=float)
+        best = np.zeros_like(cart)
+        bestd = np.full(cart.shape[0], np.inf)
+        for i in range(-2, 3):
+            for j in range(-2, 3):
+                for k in range(-2, 3):
+                    shift = (i * b3[0] + j * b3[1] + k * b3[2])
+                    dd = np.linalg.norm(cart - shift[None, :], axis=1)
+                    m = dd < bestd
+                    bestd = np.where(m, dd, bestd)
+                    best[m] = shift
+        return cart - best
     best = np.zeros_like(cart)
     bestd = np.full(cart.shape[0], np.inf)
     for i in range(-2, 3):
@@ -568,8 +602,11 @@ def point_to_segment_distance(points: np.ndarray, curve: np.ndarray,
 
     分块计算, 避免 O(N·M) 的显存峰值。
     """
-    p = np.asarray(points, dtype=float).reshape(-1, 2)
-    c = np.asarray(curve, dtype=float).reshape(-1, 2)
+    p = np.asarray(points, dtype=float)
+    c = np.asarray(curve, dtype=float)
+    dim = c.shape[1] if c.ndim == 2 else 2
+    p = p.reshape(-1, dim)
+    c = c.reshape(-1, dim)
     if len(c) < 2:
         raise ValueError("折线至少要两个顶点")
     a = c[:-1]
@@ -723,12 +760,17 @@ def blur_cartesian(field: np.ndarray, b2d: np.ndarray, sigma_cells: float,
 
     核的支撑集按**笛卡尔距离**选(不是分数坐标里的方窗)⇒ 严格协变。
     """
-    h = float(np.linalg.norm(b2d[0]))
+    # σ_kernel 的单位 = **倒格矢(每原胞)**, 而核的偏移 (a, b) 是**网格格**
+    # (np.roll 移 1 格) ⇒ 偏移 (1,0) 的距离是 |b1| 个倒格矢单位。
+    # 于是 σ = |b1| ⇒ 核半径 rmax·σ = 3 个**网格格** —— 这正是期望的语义
+    # ("blur_cells = 几个网格格")。
+    b_kernel = np.asarray(b3d if b3d is not None else b2d, dtype=float)
+    len_b1 = float(np.linalg.norm(b_kernel[0]))
+    sigma_units = float(sigma_cells) * len_b1
     # 核的支撑集: 若 b2d 接近奇异(面内切块对 fcc 就是), 支撑集会算成天文
     # 数字。给出完整 3D 倒格矢时, 偏移 (a,b) 的距离按 **3D** 算 ⇒ 非奇异。
     # 对六方晶格 b1、b2 的 z 分量为 0 ⇒ 与只用 b2d **逐位一致**。
-    b_kernel = b3d if b3d is not None else b2d
-    di, dj, w = lattice_kernel(b_kernel, sigma_cells * h, rmax)
+    di, dj, w = lattice_kernel(b_kernel, sigma_units, rmax)
     num = np.zeros_like(field)
     den = np.zeros_like(field)
     for a, b, wt in zip(di, dj, w):
