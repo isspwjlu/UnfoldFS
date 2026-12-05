@@ -266,27 +266,38 @@ plotting script works on them unchanged.
 ## 6. Known limitations (the short version)
 
 1. **No SOC** (`ISPIN = 1`) — gap values are a baseline only.
-2. The k sampling of a metallic path is still sparse, so a **quantitative
+2. **Magnetism is implemented but exercised only on synthetic test data.**
+   Both layouts are read: *collinear* (`ISPIN = 2` — two spin components in
+   the WAVECAR) and *non-collinear* (`LNONCOLLINEAR = .TRUE.` — the
+   EIGENVAL header still says `ISPIN = 1`, but every k point carries
+   2×NBANDS bands, so the spin structure is inferred from the file
+   layout rather than from the header field). The two files split their
+   spin blocks differently (EIGENVAL per k point, WAVECAR globally), so
+   the package maps them explicitly and cross-checks the eigenvalues
+   against each other: a mismatch is reported instead of being silently
+   mis-assigned. Run it on a real magnetic calculation before trusting
+   the result.
+3. The k sampling of a metallic path is still sparse, so a **quantitative
    Fermi-surface shape** needs a denser sampling of the supercell BZ; the
    energies, the connectivity of the bands, the topology (how many pockets) and
    the choice of E_F are reliable.
-3. Per-band data is not symmetrised ⇒ per-band weights are not quantitative.
-4. **The isosurface of `A(k,E_F)` is NOT the Fermi surface** — it gives the two
+4. Per-band data is not symmetrised ⇒ per-band weights are not quantitative.
+5. **The isosurface of `A(k,E_F)` is NOT the Fermi surface** — it gives the two
    **flanks** of the Gaussian ridge, not its crest. `FS.cube` *is* `A(k,E_F)`
    (as a volume), so isosurfacing it gives the flanks too. Draw the Fermi
    surface from `FS.bxsf` / `band.N` (per-band energies ⇒ E = E_F contour),
    or better use `unfoldfs fs`, which extracts the crest directly (§2.1).
-5. The weights in `WEIGHT.grd` are the **strict spectral weights of the
+6. The weights in `WEIGHT.grd` are the **strict spectral weights of the
    unfolding** (Σ_g |C(g+k'−K)|² per candidate), not the per-primitive-band
    |c(k)|² of vaspkit 282; the physics differs and the numbers are not
    comparable.
-6. **The plane-wave route requires `WAVECAR`**, which VASP writes only when
+7. **The plane-wave route requires `WAVECAR`**, which VASP writes only when
    `LWAVE = .TRUE.` and which is large (11 GB for the 3×1×1 supercell of
    1T-TaS₂ on a 96 × 96 mesh). A calculation made without it cannot be
    unfolded by this route afterwards. The route also does not deliver
    orbital-resolved weights: obtaining them from plane waves requires a
    stricter, atom-centred projection (Quan et al., PRB **113** (2026)).
-7. **A covariance residual remains on the plane-wave route.** Operations
+8. **A covariance residual remains on the plane-wave route.** Operations
    that do not preserve the supercell lattice break the folding itself
    (this happens in any unfolding method); on the mesh points where a
    supercell state is shared between two candidate momenta (0.26 % of the

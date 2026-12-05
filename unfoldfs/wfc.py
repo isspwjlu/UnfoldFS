@@ -83,12 +83,14 @@ class WavecarHeader:
 
 @dataclass(frozen=True)
 class WavecarKpoint:
-    """一个 k 点的平面波数据。"""
+    """一个 (自旋分量, k 点) 的平面波数据。"""
     index: int
     k_frac: np.ndarray      # **分数** k(超胞的晶体坐标) —— VASP 就这么写的
     nplw: int
     gvec: np.ndarray        # (nplw,3) 整数 G 索引(超胞倒空间基)
     coeffs: np.ndarray      # (nbands, nplw) 复系数
+    spin: int = 0           # 自旋分量号 (0/1); 非共线时整个文件只有一个分量
+    energies: Optional[np.ndarray] = None   # (nbands,) 该 k 的特征值(eV)
 
 
 def _precision_of(rtag: int) -> str:
@@ -214,29 +216,41 @@ def gvectors_for_k(hdr: WavecarHeader, k_frac: np.ndarray, nplw: int,
 
 def iter_wavecar_kpoints(path: str, hdr: WavecarHeader
                           ) -> Iterator[WavecarKpoint]:
-    """逐 k 点读出 (k, G 索引, 系数)。
+    """逐 (自旋分量, k 点) 读出 (k, G 索引, 系数)。
 
-    系数按 (band, nplw) 排布; 只取第一个自旋分量(本实现只支持 ISPIN=1)。
+    系数按 (band, nplw) 排布。**遍历全部自旋分量**: 共线磁性 (ISPIN=2) 的
+    WAVECAR 里有两套系数 (记录偏移里的 ``(ispin-1)`` 项), 而非共线磁性
+    (LNONCOLLINEAR) 的自旋已经在 nbands 里(整个文件只有一个分量)。
+
+    每个 k 块的头记录里还带着该 k 的特征值(``[E, ?, occ] × nbands``), 一并
+    读出 —— 反折叠侧用它与 EIGENVAL 的能量交叉核对, 避免自旋分段方式理解错
+    而静默算错。
     """
     dt = np.complex64 if hdr.precision == "complex64" else np.complex128
     itemsize = 8 if hdr.precision == "complex64" else 16
     cell_scale: Optional[float] = None
     with open(path, "rb") as fh:
-        for ikpt in range(1, hdr.nkpts + 1):
-            off = _rec_offset(hdr, 1, ikpt, 0) * hdr.recl
-            fh.seek(off)
-            dump = np.frombuffer(fh.read(8 * (4 + 3 * hdr.nbands)),
-                                 dtype=np.float64, count=4 + 3 * hdr.nbands)
-            nplw = int(dump[0])
-            k_frac = np.asarray(dump[1:4], dtype=float)
-            gvec, cell_scale = gvectors_for_k(hdr, k_frac, nplw, cell_scale)
-            coeffs = np.empty((hdr.nbands, nplw), dtype=np.complex128)
-            for ib in range(hdr.nbands):
-                fh.seek(_rec_offset(hdr, 1, ikpt, ib + 1) * hdr.recl)
-                raw = fh.read(itemsize * nplw)
-                if len(raw) < itemsize * nplw:
-                    raise ValueError("WAVECAR 在第 %d 个 k 的第 %d 条带处被截断"
-                                     % (ikpt, ib + 1))
-                coeffs[ib] = np.frombuffer(raw, dtype=dt, count=nplw)
-            yield WavecarKpoint(index=ikpt - 1, k_frac=k_frac, nplw=nplw,
-                               gvec=gvec, coeffs=coeffs)
+        for ispin in range(1, max(1, int(hdr.nspin)) + 1):
+            for ikpt in range(1, hdr.nkpts + 1):
+                off = _rec_offset(hdr, ispin, ikpt, 0) * hdr.recl
+                fh.seek(off)
+                dump = np.frombuffer(fh.read(8 * (4 + 3 * hdr.nbands)),
+                                     dtype=np.float64, count=4 + 3 * hdr.nbands)
+                nplw = int(dump[0])
+                k_frac = np.asarray(dump[1:4], dtype=float)
+                # 头记录里每条带 3 个数: 特征值, ?, 占据
+                eig = np.asarray(dump[4:4 + 3 * hdr.nbands],
+                                 dtype=float).reshape(hdr.nbands, 3)[:, 0]
+                gvec, cell_scale = gvectors_for_k(hdr, k_frac, nplw, cell_scale)
+                coeffs = np.empty((hdr.nbands, nplw), dtype=np.complex128)
+                for ib in range(hdr.nbands):
+                    fh.seek(_rec_offset(hdr, ispin, ikpt, ib + 1) * hdr.recl)
+                    raw = fh.read(itemsize * nplw)
+                    if len(raw) < itemsize * nplw:
+                        raise ValueError(
+                            "WAVECAR 在自旋 %d 第 %d 个 k 的第 %d 条带处被截断"
+                            % (ispin, ikpt, ib + 1))
+                    coeffs[ib] = np.frombuffer(raw, dtype=dt, count=nplw)
+                yield WavecarKpoint(index=ikpt - 1, k_frac=k_frac, nplw=nplw,
+                                   gvec=gvec, coeffs=coeffs, spin=ispin - 1,
+                                   energies=eig)

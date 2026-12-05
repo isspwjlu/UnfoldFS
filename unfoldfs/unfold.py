@@ -199,6 +199,117 @@ def _match_k(target: np.ndarray, source: np.ndarray,
     return idx
 
 
+def _band_slot_table(band, band_idx, n_k: int, nspin: int,
+                     n_per_spin: int) -> np.ndarray:
+    """(自旋, 该自旋内的带号) -> EIGENVAL 带轴下标 的映射表。
+
+    返回 (n_k, nspin, n_per_spin) 的整数数组; -1 表示该槽不存在。
+
+    非自旋时退化成恒等映射(EIGENVAL 的带轴就是 WAVECAR 的带轴)。
+    """
+    if nspin == 1:
+        tab = np.tile(np.arange(n_per_spin)[None, None, :], (n_k, 1, 1))
+        return tab.astype(int)
+    bs = np.asarray(band.band_spin)[band_idx]            # (n_k, n_total)
+    bi = np.asarray(band.band_index_in_spin)[band_idx]    # (n_k, n_total)
+    tab = np.full((n_k, nspin, n_per_spin), -1, dtype=int)
+    for k in range(n_k):
+        for slot in range(bs.shape[1]):
+            s = int(bs[k, slot])
+            b = int(bi[k, slot])
+            if 0 <= s < nspin and 0 <= b < n_per_spin:
+                tab[k, s, b] = slot
+    return tab
+
+
+def _place_spin_weights(w, comp, w_best, completeness, slot_of, j, kp,
+                         nspin_wc: int, n_per_spin: int,
+                         n_band_use: int, band=None, band_idx=None,
+                         magnetic: bool = False) -> None:
+    """把一个 (自旋, k) 的权重放进 EIGENVAL 的带轴槽位, 并核对特征值。
+
+    * 共线磁性: WAVECAR 的第 s 个自旋分量的第 b 条带 -> EIGENVAL 的
+      (spin=s, 带号=b) 槽。
+    * 非共线磁性: WAVECAR 只有一个分量, 但它的 nbands 是**总数**, 前半是
+      自旋 0、后半是自旋 1。
+
+    特征值核对: WAVECAR 头记录里带着该 k 的特征值, 必须与 EIGENVAL 对应
+    槽位的能量一致 —— 这是"自旋分段方式理解错了"的唯一兜底, 不一致就报错
+    而不是静默算错。
+    """
+    nb_wc = w.shape[1]
+    if nspin_wc > 1:
+        spin = int(kp.spin)
+        if spin >= slot_of.shape[1]:
+            raise ValueError(
+                "WAVECAR 的自旋分量 %d 超出 EIGENVAL 的 %d 个分量 —— "
+                "两个文件不自洽" % (spin, slot_of.shape[1]))
+        for b in range(nb_wc):
+            if b >= n_per_spin:
+                raise ValueError(
+                    "WAVECAR 自旋分量 %d 有 %d 条带, 超过每自旋的 %d 条 —— "
+                    "两个文件不自洽" % (spin, nb_wc, n_per_spin))
+            slot = int(slot_of[j, spin, b])
+            if slot < 0:
+                raise ValueError(
+                    "EIGENVAL 里找不到 (自旋 %d, 带 %d) 对应的带槽 —— "
+                    "两个文件的带结构不符" % (spin, b))
+            w_best[j, :, slot] = w[:, b]
+            completeness[j, slot] = comp[b]
+    else:
+        for b in range(nb_wc):
+            if b < n_per_spin:
+                spin, bb = 0, b
+            else:
+                spin, bb = 1, b - n_per_spin
+            if spin >= slot_of.shape[1] or bb >= slot_of.shape[2]:
+                raise ValueError(
+                    "WAVECAR 的第 %d 条带超出了 EIGENVAL 的自旋/带结构 —— "
+                    "两个文件不自洽" % b)
+            slot = int(slot_of[j, spin, bb])
+            if slot < 0:
+                raise ValueError(
+                    "EIGENVAL 里找不到 (自旋 %d, 带 %d) 对应的带槽 —— "
+                    "两个文件的带结构不符" % (spin, bb))
+            w_best[j, :, slot] = w[:, b]
+            completeness[j, slot] = comp[b]
+    # ---- 特征值交叉核对(兜底): **只对磁性路径**做。
+    #   非自旋时两文件的带轴顺序唯一, 不存在分段歧义; 磁性时 EIGENVAL 与
+    #   WAVECAR 的自旋分段方式不同(前者每 k 块内分段, 后者全局按分量排),
+    #   一旦理解错就会把自旋错配 —— 这正是特征值核对要抓的。
+    eig = getattr(kp, "energies", None)
+    if eig is not None and band is not None and band_idx is not None and magnetic:
+        for b in range(nb_wc):
+            if b < n_per_spin:
+                spin, bb = (int(kp.spin), b) if nspin_wc > 1 else (0, b)
+            else:
+                spin, bb = (1, b - n_per_spin)
+            if spin >= slot_of.shape[1] or bb >= slot_of.shape[2]:
+                continue
+            slot = int(slot_of[j, spin, bb])
+            if slot < 0:
+                continue
+            ref = _eig_energy_at(band, band_idx, j, slot)
+            if not np.isfinite(ref):
+                continue
+            d = abs(float(eig[b]) - float(ref))
+            if d > 1e-3:
+                raise ValueError(
+                    "WAVECAR 与 EIGENVAL 的带对不上: k=%d 自旋=%d 带=%d 处 "
+                    "WAVECAR 特征值 %.6f eV, EIGENVAL %.6f eV (差 %.2e eV) —— "
+                    "两个文件的自旋分段方式或带序不一致"
+                    % (j, spin, bb, float(eig[b]), float(ref), d))
+
+
+def _eig_energy_at(band, band_idx, j: int, slot: int) -> float:
+    """EIGENVAL 在 k_list 位置 j、带槽 slot 处的能量。"""
+    e = np.asarray(band.energies, dtype=float)
+    try:
+        return float(e[band_idx[j], slot])
+    except (IndexError, ValueError):
+        return float("nan")
+
+
 def _pack_unfolded(w_best, band, band_idx, k_list, m_eff, tr, b_prim, b_super,
                    strict_dominance,
                    min_dominance: float = MIN_DOMINANCE) -> UnfoldedResult:
@@ -310,18 +421,51 @@ def unfold_supercell_plane_waves(band: BandData, wavecar_path: str, tr: Transfor
     k_list = np.atleast_2d(np.asarray(k_super_list, dtype=float))
     n_k = k_list.shape[0]
     n_band_eig = int(band.energies.shape[1])
-    header = read_wavecar_header(wavecar_path, nkpts=n_k, nspin=1)
-    if header.nbands < n_band_eig:
-        raise ValueError(
-            "WAVECAR 只有 %d 条带, 少于 EIGENVAL 的 %d 条 —— WAVECAR 与 "
-            "EIGENVAL 必须出自同一次计算" % (header.nbands, n_band_eig))
-    n_band_use = min(header.nbands, n_band_eig)
-    det_m = int(tr.det)
-    m_inv_T = np.asarray(tr.m_inv, dtype=float).T
     # EIGENVAL 的行序**不假定**与 grid_map.k_super 相同: k 点的物理身份由
     # 周期距离匹配给出。WAVECAR 的 k 也按同一份 k_list 匹配 ⇒ 两者的系数
     # 与能量在同一个 k 上对齐。
     band_idx = _match_k(k_list, band.kpoints)
+    header = read_wavecar_header(wavecar_path, nkpts=n_k)
+    nspin_eig = int(getattr(band, "nspin", 1))
+    nspin_wc = max(1, int(header.nspin))
+    if nspin_eig == 1 and nspin_wc > 1:
+        raise ValueError(
+            "WAVECAR 有 %d 个自旋分量, 而 EIGENVAL 是非自旋的 —— 两者必须出自"
+            "同一次计算" % nspin_wc)
+    if nspin_eig > 1 and nspin_wc == 1:
+        # 非共线磁性: WAVECAR 的 nbands 已经是**总数**(两个自旋分量合在一个
+        # 分量里), 而 EIGENVAL 里是每 k 2×NBANDS 条 ⇒ 每自旋带数减半
+        if header.nbands != n_band_eig:
+            raise ValueError(
+                "WAVECAR 的 %d 条带与 EIGENVAL 的 %d 条总带不符 —— "
+                "非共线磁性的 WAVECAR 与 EIGENVAL 必须出自同一次计算"
+                % (header.nbands, n_band_eig))
+        n_per_spin = n_band_eig // 2
+    elif nspin_eig > 1:
+        # 共线磁性: WAVECAR 每个自旋分量各有 nbands 条, EIGENVAL 是总带数
+        n_per_spin = n_band_eig // 2
+        if header.nbands != n_per_spin:
+            raise ValueError(
+                "WAVECAR 每个自旋分量有 %d 条带, 而 EIGENVAL 的总带数 %d "
+                "对应每自旋 %d 条 —— 两者必须出自同一次计算"
+                % (header.nbands, n_band_eig, n_per_spin))
+    else:
+        # 非自旋: 带轴顺序唯一(EIGENVAL 与 WAVECAR 都是带号顺序), 没有分段
+        # 歧义 ⇒ 用原来的 min 语义(合成/截断的文件允许 WAVECAR 带数更多)
+        n_per_spin = n_band_eig
+        if header.nbands < n_band_eig:
+            raise ValueError(
+                "WAVECAR 只有 %d 条带, 少于 EIGENVAL 的 %d 条 —— WAVECAR 与 "
+                "EIGENVAL 必须出自同一次计算" % (header.nbands, n_band_eig))
+        n_band_use = min(header.nbands, n_band_eig)
+    if nspin_eig > 1:
+        n_band_use = n_band_eig
+    # 每个 k 的带槽映射: (自旋, 该自旋内的带号) -> EIGENVAL 带轴下标。
+    # EIGENVAL 与 WAVECAR 的自旋分段方式不同(EIGENVAL 每个 k 块内分段,
+    # WAVECAR 全局按自旋分量排), 直接展平会错位 ⇒ 用显式映射表。
+    slot_of = _band_slot_table(band, band_idx, n_k, nspin_eig, n_per_spin)
+    det_m = int(tr.det)
+    m_inv_T = np.asarray(tr.m_inv, dtype=float).T
     w_best = np.zeros((n_k, det_m, n_band_use))
     completeness = np.zeros((n_k, n_band_use))
     matched = np.zeros(n_k, dtype=bool)
@@ -340,7 +484,7 @@ def unfold_supercell_plane_waves(band: BandData, wavecar_path: str, tr: Transfor
             raise ValueError(
                 "WAVECAR 的第 %d 个 k 点在 EIGENVAL 的 k 列表里找不到"
                 "(最近距离 %.2e)" % (kp.index, d[j]))
-        if matched[j]:
+        if matched[j] and nspin_wc == 1:
             raise ValueError(
                 "两个 WAVECAR k 点匹配到了同一个 k 列表位置(下标 %d) —— "
                 "匹配发生塌缩, 会静默覆盖系数; 检查 WAVECAR/EIGENVAL 的 "
@@ -359,12 +503,13 @@ def unfold_supercell_plane_waves(band: BandData, wavecar_path: str, tr: Transfor
                 "第 %d 个 k 点有平面波无法归入任何一个候选等价类(最大残差 "
                 "%.2e) —— 变换矩阵与 WAVECAR 的晶胞不自洽" % (kp.index,
                                                              dd.min(axis=1).max()))
-        w, comp = plane_wave_weights(kp.coeffs[:n_band_use].T, labels,
-                                     np.arange(det_m))
-        w_best[j] = w
-        completeness[j] = comp
+        w, comp = plane_wave_weights(kp.coeffs.T, labels, np.arange(det_m))
+        _place_spin_weights(w, comp, w_best, completeness, slot_of, j, kp,
+                            nspin_wc, n_per_spin, n_band_use,
+                            band=band, band_idx=band_idx,
+                            magnetic=(nspin_eig > 1 or nspin_wc > 1))
         n_matched += 1
-    if n_matched != n_k:
+    if nspin_wc == 1 and n_matched != n_k:
         raise ValueError("WAVECAR 匹配到 %d 个 k 点, 期望 %d" % (n_matched, n_k))
     if not matched.all():
         raise ValueError("WAVECAR 有 %d 个 k 点没有匹配到 k 列表"
