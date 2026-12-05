@@ -26,7 +26,7 @@ import os
 import shutil
 import sys
 from dataclasses import dataclass, replace
-from typing import List, Optional, Sequence
+from typing import List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -47,7 +47,7 @@ from .fsout import (band_edges, has_fermi_crossing, make_e_grid,
                     write_cube, write_fermisurfer_bands,
                     write_spectral_npz)
 from .geometry import (SymmetryOps, common_symmetry_ops_detailed,
-                       ops_preserving_cartesian_direction,
+                       ops_preserving_magnetization, ops_preserving_plane,
                        primitive_symmetry_ops, read_poscar, read_transmat,
                        reciprocal, reciprocal_inplane, resolve_transform)
 from .grid import (GridSpec, build_grid_map, choose_grid_points,
@@ -498,6 +498,38 @@ def _write_spectral_npz(path: str, expanded, b_prim: np.ndarray, e_f: float, *,
     np.savez_compressed(path, **arrays)
 
 
+def _mag_dir(arg) -> tuple:
+    """磁化方向(笛卡尔单位矢量)。
+
+    ``arg`` = ``"x"`` / ``"y"`` / ``"z"`` 或 "ax,ay,az"(逗号分隔); 缺省 = z。
+    ⚠ ISPIN=2 的**共线**磁化(VASP 的 LNONCOLLINEAR=F)沿 z ✓; 面内磁体
+    必须显式给方向 —— fcc 里 z 与 x 的子群只重叠 1/4 ⇒ 给错方向会把自旋
+    混在一起而不报错。
+    """
+    if not arg:
+        return (0.0, 0.0, 1.0)
+    txt = str(arg).strip().lower()
+    named = {"x": (1.0, 0.0, 0.0), "y": (0.0, 1.0, 0.0),
+             "z": (0.0, 0.0, 1.0)}
+    if txt in named:
+        return named[txt]
+    parts = [float(x) for x in txt.replace(";", ",").split(",")]
+    if len(parts) != 3:
+        raise ValueError("磁化方向应为 x/y/z 或三个分量, 得到 %r" % (arg,))
+    norm = float(np.linalg.norm(parts))
+    if norm < 1e-12:
+        raise ValueError("磁化方向不能为零向量")
+    return tuple(x / norm for x in parts)
+
+
+def _npz_nspin(npz_path: str) -> int:
+    """npz 里的自旋数(1 = 非磁性; 磁性算例写 nspin=2)。"""
+    with np.load(npz_path, allow_pickle=True) as data:
+        if "nspin" not in data.files:
+            return 1
+        return int(np.asarray(data["nspin"]).reshape(-1)[0])
+
+
 def cmd_unfold(args: argparse.Namespace) -> int:
     """读 VASP 输出 -> 反折叠(平面波路线) -> 对称扩展 -> 写费米面文件。"""
     run_dir = args.dir
@@ -620,17 +652,22 @@ def cmd_unfold(args: argparse.Namespace) -> int:
     symmetrize = not getattr(args, "no_symmetrize", False)
     full_ops = primitive_symmetry_ops(prim, _symprec(args))
     spin_ops = None
+    total_ops = full_ops
     if symmetrize and int(getattr(band, "nspin", 1)) > 1:
-        # 磁性体系: **总谱**用完整点群对称化(总谱对自旋翻转不变 ⇒ 合法);
-        # **自旋分辨**的谱只能用"保持磁化方向"的子群 —— 全点群里有一半操作
-        # 把磁化方向翻转(铁磁体沿 z 时 48 个里 24 个)⇒ 它们把自旋↑的态映到
-        # 自旋↓ ⇒ 平均等于把两个自旋混在一起(实测: 脊顶场碎裂, 提不出费米面)。
-        spin_ops = ops_preserving_cartesian_direction(full_ops, b_prim,
-                                                       (0.0, 0.0, 1.0))
-        print("磁性体系      : 总谱按**完整点群**对称化; 自旋分辨的谱按"
-              "**保持磁化方向**的子群对称化(%d/%d 个操作; ISPIN=2 的磁化方向"
-              "取 z)"
-              % (len(spin_ops.rotations), len(full_ops.rotations)))
+        # 磁性体系: 磁化有序的态**不是**完整点群下的不变态 —— 把磁化方向映到
+        # 别的方向的操作会把态映到**另一个态** ⇒ 对称化会强加一个体系没有的
+        # 对称性 ⇒ 总谱只能在"余群"(m' = ±m)里对称化; 自旋分辨的谱更严:
+        # 只能在"保持磁化方向"的子群(m' = +m)里对称化。
+        # ⚠ 磁矩是**赝矢量**: 镜像会翻转磁矩 ⇒ 判据用 det(R)·R·m。
+        m_hat = _mag_dir(getattr(args, "mag_dir", None))
+        total_ops = ops_preserving_magnetization(full_ops, b_prim, m_hat,
+                                                 allow_sign_flip=True)
+        spin_ops = ops_preserving_magnetization(full_ops, b_prim, m_hat)
+        print("磁性体系      : 总谱按**余群**(m' = ±m, %d/%d 个操作)对称化; "
+              "自旋分辨的谱按**保持磁化方向**的子群(m' = +m, %d 个操作)对称化"
+              "(磁化方向 %s; ISPIN=2 的共线磁化默认沿 z)"
+              % (len(total_ops.rotations), len(full_ops.rotations),
+                 len(spin_ops.rotations), m_hat))
     _warn_if_symmetry_undercounted(prim, _symprec(args))
     n_common = int(gm.ops.rotations.shape[0])
 
@@ -650,7 +687,7 @@ def cmd_unfold(args: argparse.Namespace) -> int:
     values = build_spectral_function(expanded, np.array([e_f]),
                                      args.sigma)[:, 0]
     if symmetrize:
-        values = symmetrize_spectral_function(values, gm, ops=full_ops)
+        values = symmetrize_spectral_function(values, gm, ops=total_ops)
     comments = _fs_comments(e_f, args, vbm, cbm)
 
     cube_path = os.path.join(args.outdir, "FS.cube")
@@ -682,7 +719,7 @@ def cmd_unfold(args: argparse.Namespace) -> int:
     _write_spectral_npz(npz_path, expanded, b_prim, e_f, vbm=vbm, cbm=cbm,
                         e_grid=e_grid, sigma=args.sigma,
                         symmetrize=gm if symmetrize else None,
-                        ops=full_ops if symmetrize else None,
+                        ops=total_ops if symmetrize else None,
                         provenance=provenance,
                         spin_expanded=spin_expanded or None,
                         spin_ops=spin_ops)
@@ -971,6 +1008,39 @@ def _symmetry_summary(gm) -> str:
     return f"保留 {n_keep} / 剔除 {len(dropped)} (原因: {detail})"
 
 
+def dispersion_3d(k_frac: np.ndarray, a_ef: np.ndarray, ops) -> Tuple[float, float]:
+    """**3D 网格**上的协变性 δ(R)(A(k,E_F) 的相对离散度)。
+
+    切片上的 δ(R) 对三维体系**没有意义**: 只有保持该切片的操作才适用,
+    而对称化用的是整个三维网格 ⇒ 必须在整个网格上量。
+
+    ``k_frac`` (n,3) 分数坐标; ``a_ef`` (n,) A(k,E_F); ``ops`` 对称操作。
+    返回 (max, mean)。
+    """
+    from unfoldfs.geometry import rotation_inverse
+    kf = np.mod(np.asarray(k_frac, dtype=float), 1.0)
+    a_ef = np.asarray(a_ef, dtype=float)
+    n = [int(round(1.0 / float(np.median(np.diff(np.unique(
+        np.round(kf[:, ax], 9))))))) for ax in range(3)]
+    n1, n2, n3 = n
+    idx = np.arange(kf.shape[0])
+    frac = np.column_stack([(idx // (n2 * n3)) / n1,
+                             ((idx // n3) % n2) / n2,
+                             (idx % n3) / n3])
+    devs = []
+    for r in np.asarray(ops.rotations):
+        f2 = np.mod(frac @ rotation_inverse(r), 1.0)
+        i2 = np.rint(f2[:, 0] * n1).astype(int) % n1
+        j2 = np.rint(f2[:, 1] * n2).astype(int) % n2
+        k2 = np.rint(f2[:, 2] * n3).astype(int) % n3
+        img = a_ef[(i2 * n2 + j2) * n3 + k2]
+        devs.append(float(np.abs(a_ef - img).max()))
+    mx = float(np.max(a_ef))
+    if not mx > 0 or not devs:
+        return 0.0, 0.0
+    return float(max(devs) / mx), float(np.mean(devs) / mx)
+
+
 def cmd_fs(args: argparse.Namespace) -> int:
     """从 ``A(k,E).npz`` 提取费米面(脊顶)并做诊断。
 
@@ -982,6 +1052,7 @@ def cmd_fs(args: argparse.Namespace) -> int:
     恒得 0。这里从逐带数据重建原始谱, 同时报出对称化后的值作对照。
     """
     slice_ = load_spectral_npz(args.npz, kz=args.kz)
+    nspin_npz = _npz_nspin(args.npz)
     prim = read_poscar(args.prim)
     b_prim = reciprocal(prim.lattice)
     # 面内倒格矢基: 直接切前两行对 fcc 会得到**奇异**的 2×2 块 ⇒ 面内
@@ -1010,15 +1081,32 @@ def cmd_fs(args: argparse.Namespace) -> int:
     # --- 协变性诊断: 原始谱 vs 对称化后的谱 ---
     if not args.no_covariance:
         ops = primitive_symmetry_ops(prim, symprec=args.symprec)
+        # ⚠ 磁性体系: 诊断必须用**同一个**群(余群)—— 用完整点群会永远报
+        #   "不协变"(磁化有序的态本来就不是完整点群下的不变态)。
+        if nspin_npz > 1:
+            ops = ops_preserving_magnetization(
+                ops, b_prim, _mag_dir(getattr(args, "mag_dir", None)),
+                allow_sign_flip=True)
         print(f"点群: {len(ops.rotations)} 个操作 "
-              f"(spglib symprec={args.symprec:g} Å)")
-        raw = spectral_at_ef_from_bands(
-            slice_.band_e, slice_.band_w, slice_.valid, slice_.e_grid,
-            slice_.e_f, slice_.sigma)
-        d_raw_max, d_raw_mean = dispersion(raw, ops, b_prim,
-                                           fx=slice_.fx, fy=slice_.fy)
-        d_sym_max, d_sym_mean = dispersion(slice_.a_ef, ops, b_prim,
-                                           fx=slice_.fx, fy=slice_.fy)
+              f"(spglib symprec={args.symprec:g} Å"
+              + (", 磁性体系取余群(m' = ±m)" if nspin_npz > 1 else "") + ")")
+        if nspin_npz > 1:
+            # 磁性三维体系: 切片上的 δ(R) 没有意义 ⇒ 在**整个 3D 网格**上量
+            with np.load(args.npz, allow_pickle=True) as _d:
+                _kf = np.asarray(_d["k_frac"], dtype=float)
+                _eg = np.asarray(_d["e_grid"], dtype=float)
+                _a = np.asarray(_d["A"], dtype=float)
+            _ief = int(np.argmin(np.abs(_eg - slice_.e_f)))
+            d_sym_max, d_sym_mean = dispersion_3d(_kf, _a[:, _ief], ops)
+            d_raw_max, d_raw_mean = d_sym_max, d_sym_mean
+        else:
+            raw = spectral_at_ef_from_bands(
+                slice_.band_e, slice_.band_w, slice_.valid, slice_.e_grid,
+                slice_.e_f, slice_.sigma)
+            d_raw_max, d_raw_mean = dispersion(raw, ops, b_prim,
+                                               fx=slice_.fx, fy=slice_.fy)
+            d_sym_max, d_sym_mean = dispersion(slice_.a_ef, ops, b_prim,
+                                               fx=slice_.fx, fy=slice_.fy)
         print(f"协变性 δ(R): 未对称化 max "
               f"{d_raw_max:.3e} | mean {d_raw_mean:.3e}")
         print(f"                  对称化后 max {d_sym_max:.3e} | "
@@ -1035,34 +1123,40 @@ def cmd_fs(args: argparse.Namespace) -> int:
                         min_weight_frac=args.min_weight_frac,
                         b2d=b2d, blur_cells=args.blur,
                         b3d=np.asarray(b_prim)[:3])
-    if args.symmetrize and spin_sel != "total":
-        # ⚠ 自旋分辨的谱**不能**用全点群平均: 点群操作会把自旋↑的态映到
-        #   自旋↓(铁磁体沿 z 时 48 个操作里有一半翻转磁矩方向) ⇒ 平均等于把
-        #   两个自旋混在一起。改用**同时保持磁化方向与切片平面**的子群。
-        ops_s = primitive_symmetry_ops(prim, symprec=args.symprec)
-        ops_m = ops_preserving_cartesian_direction(ops_s, b_prim,
-                                                   (0.0, 0.0, 1.0))
-        zc = float(slice_.kz_used) - round(float(slice_.kz_used))
-        keep = []
-        for r in np.asarray(ops_m.rotations):
-            col = r[:, 2]
-            keep.append(abs(float(col[0])) < 1e-8
-                        and abs(float(col[1])) < 1e-8
-                        and (abs(float(col[2]) - 1.0) < 1e-8
-                             or (abs(zc) < 1e-6
-                                 and abs(float(col[2]) + 1.0) < 1e-8)))
-        ops_s = SymmetryOps(np.asarray(ops_m.rotations)[keep],
-                            np.asarray(ops_m.translations)[keep])
-        print("自旋分辨      : 脊顶场只按**保持磁化方向且保持该切片平面**的"
-              "子群对称化(%d/%d 个操作)"
-              % (int(sum(keep)), len(ops_m.rotations)))
+    crest_ops = None
+    if args.symmetrize:
+        # 脊顶场本身也要轨道平均: 嵌套体系(如体相 1T-TaS2)在嵌套向量处
+        # 两条带在 E_F 附近交换 → 主峰跳到另一条 → E* 偏离 E_F → 等值线在那里
+        # 不存在 → **费米面的臂在"腰"处整段消失**。
+        # ⚠ 与 --no-covariance **无关**: 那个只是跳过诊断输出, 不该改变费米面。
+        crest_ops = primitive_symmetry_ops(prim, symprec=args.symprec)
+        if nspin_npz > 1:
+            # ⚠ 磁性体系: 磁化有序的态不是完整点群下的不变态 ⇒ 只在
+            #   "余群"(总谱, m' = ±m)或"保持磁化方向的子群"(自旋分辨,
+            #   m' = +m)里对称化; 再与"保持该切片平面"的操作取交集 ——
+            #   别的 kz 层的点混进来等于把不同平面平均。
+            m_hat = _mag_dir(getattr(args, "mag_dir", None))
+            mag_ops = ops_preserving_magnetization(
+                crest_ops, b_prim, m_hat,
+                allow_sign_flip=(spin_sel == "total"))
+            z_frac = float(np.asarray(slice_.k_frac)[0, 2])
+            plane_ops = ops_preserving_plane(crest_ops, 2, z_frac)
+            plane_set = {tuple(int(x) for x in np.asarray(r).ravel())
+                         for r in np.asarray(plane_ops.rotations)}
+            keep = [i for i, r in enumerate(np.asarray(mag_ops.rotations))
+                    if tuple(int(x) for x in np.asarray(r).ravel())
+                    in plane_set]
+            crest_ops = SymmetryOps(np.asarray(mag_ops.rotations)[keep],
+                                    np.asarray(mag_ops.translations)[keep])
+            print("磁性体系      : 脊顶场只按**保持磁化方向(m' = +m)且保持该"
+                  "切片平面**的操作对称化(%d/%d 个)"
+                  % (len(keep), len(mag_ops.rotations)))
     if args.symmetrize:
         # 脊顶场本身也要轨道平均: 嵌套体系(如体相 1T-TaS2)在嵌套向量处
         # 两条带在 E_F 附近交换 → 主峰跳到另一条 → E* 偏离 E_F → 等值线在那里
         # 不存在 → **费米面的臂在\"腰"处整段消失**。
         # ⚠ 与 --no-covariance **无关**: 后者只是跳过诊断输出, 不该改变费米面。
-        ops_s = primitive_symmetry_ops(prim, symprec=args.symprec)
-        crest = symmetrize_field(crest, slice_.fx, slice_.fy, ops_s)
+        crest = symmetrize_field(crest, slice_.fx, slice_.fy, crest_ops)
     if args.mode == "spectral":
         print("⚠ --mode spectral 取的是 A(k,E_F) 的等值线, "
               "那是高斯脊的**两壁**, "
@@ -1290,6 +1384,11 @@ def _add_unfold_args(p: argparse.ArgumentParser) -> None:
                         "结构坐标有 1e-5 级噪声时 1e-5 会漏掉大部分操作"
                         "(实测 1H-NbSe2: 1e-5 -> 4 个操作, 1e-4 -> 12 个) "
                         "=> 弛豫过的结构通常要放宽")
+    p.add_argument("--mag-dir", default=None,
+                   help="磁性体系的磁化方向(x/y/z 或 ax,ay,az); 缺省 z"
+                        "(ISPIN=2 的共线磁化沿 z)。面内磁体必须显式给: "
+                        "fcc 里 z 与 x 的子群只重叠 1/4 ⇒ 给错方向会把两个"
+                        "自旋混在一起而不报错")
     p.add_argument("--no-symmetrize", action="store_true",
                    help="**不做**点群轨道对称化: A(k,E) 保持逐 (K,G) 的原始"
                         "谱权重(此时费米面带对称性破缺, 见 docs/algorithms.md "
@@ -1355,6 +1454,11 @@ def _add_band_args(p: argparse.ArgumentParser) -> None:
                         "结构坐标有 1e-5 级噪声时 1e-5 会漏掉大部分操作"
                         "(实测 1H-NbSe2: 1e-5 -> 4 个操作, 1e-4 -> 12 个) "
                         "=> 弛豫过的结构通常要放宽")
+    p.add_argument("--mag-dir", default=None,
+                   help="磁性体系的磁化方向(x/y/z 或 ax,ay,az); 缺省 z"
+                        "(ISPIN=2 的共线磁化沿 z)。面内磁体必须显式给: "
+                        "fcc 里 z 与 x 的子群只重叠 1/4 ⇒ 给错方向会把两个"
+                        "自旋混在一起而不报错")
     p.add_argument("--no-symmetrize", action="store_true",
                    help="**不做**点群轨道对称化: 路径上对称相关点的展开谱权重"
                         "保持原始值(见 docs/algorithms.md §16.7)。默认是对称化"
@@ -1434,6 +1538,9 @@ def build_parser() -> argparse.ArgumentParser:
                            "spectral = A(k,E_F) 等值线(两壁, 非费米面)")
     p_fs.add_argument("--symprec", type=float, default=1e-4,
                       help="spglib 对称性容差 (Å)")
+    p_fs.add_argument("--mag-dir", default=None,
+                      help="磁性体系的磁化方向(x/y/z 或 ax,ay,az); 缺省 z"
+                           "(ISPIN=2 的共线磁化沿 z)。面内磁体必须显式给")
     p_fs.add_argument("--max-shift", type=float, default=0.25,
                       help="闸门②: |E*(k)-E_F| 上限 (eV)")
     p_fs.add_argument("--min-weight-frac", type=float, default=0.02,

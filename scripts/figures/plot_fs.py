@@ -272,9 +272,30 @@ def load(npz_path, kz=None, spin=None):
             raise SystemExit("npz 里没有 %s —— 该文件可能不是磁性算例的输出"
                              % key)
         a = d[key][sel].reshape(n1, n2, -1)
+    nspin = 1
+    with np.load(npz_path, allow_pickle=True) as _d:
+        if "nspin" in _d.files:
+            nspin = int(np.asarray(_d["nspin"]).reshape(-1)[0])
     return dict(n1=n1, n2=n2, fx=fx, fy=fy, be=be, bw=bw, va=va, a=a,
+                nspin=nspin,
                 e_grid=d["e_grid"], e_f=float(d["ef"]), sigma=float(d["sigma"]),
                 fz=fz, kz_used=float(fz[k3]), n3=n3)
+
+
+def _mag_dir(arg):
+    """磁化方向(笛卡尔单位矢量): "x"/"y"/"z" 或 "ax,ay,az"; 缺省 z。"""
+    if not arg:
+        return (0.0, 0.0, 1.0)
+    txt = str(arg).strip().lower()
+    named = {"x": (1.0, 0.0, 0.0), "y": (0.0, 1.0, 0.0),
+             "z": (0.0, 0.0, 1.0)}
+    if txt in named:
+        return named[txt]
+    parts = [float(x) for x in txt.replace(";", ",").split(",")]
+    norm = float(np.linalg.norm(parts))
+    if len(parts) != 3 or norm < 1e-12:
+        raise ValueError("磁化方向应为 x/y/z 或三个分量, 得到 %r" % (arg,))
+    return tuple(x / norm for x in parts)
 
 
 def split_paths(cs):
@@ -513,7 +534,7 @@ def symmetrize(field, ops, n1, n2, keep=None):
     out = np.zeros_like(field)
     cnt = np.zeros_like(field)
     vals = field.ravel()
-    sel = ops if keep is None else np.asarray(ops)[np.asarray(keep, dtype=bool)]
+    sel = ops if keep is None else np.asarray(ops)[np.asarray(keep, dtype=int)]
     for r in sel:
         f2 = frac @ rotation_inverse(r)
         i2 = np.rint(f2[:, 0] * n1).astype(int) % n1
@@ -654,18 +675,31 @@ def panel_data(path, b_prim, b2d, b1, b2, ops, args, geom=None):
     spin = None if spin in (None, "", "total") else int(spin)
     d = load(path.strip(), getattr(args, "kz", None), spin=spin)
     if g["keep"] == "auto":
-        # 只有**保持切片平面**的点群操作才能用于轨道平均:
-        # R 的第三列必须是 ±e3(把面外方向 e3 映到自身或反号)。
-        # 反号只在切片位于 z ≡ 0 时才把切片映到自身 ⇒ 此时才允许。
-        zc = float(d["kz_used"]) - round(float(d["kz_used"]))
-        keep = []
-        for r in np.asarray(ops):
-            col = r[:, 2]
-            ok = (abs(float(col[0])) < 1e-8 and abs(float(col[1])) < 1e-8
-                  and (abs(float(col[2]) - 1.0) < 1e-8
-                       or (abs(zc) < 1e-6 and abs(float(col[2]) + 1.0) < 1e-8)))
-            keep.append(ok)
-        g["keep"] = np.asarray(keep, dtype=bool)
+        # 只有**保持切片平面**的点群操作才能用于轨道平均(别的 kz 层的点混
+        # 进来等于把不同平面平均)。磁性体系还要求**保持磁化方向**: 翻转磁
+        # 矩的操作把自旋↑映到自旋↓ ⇒ 自旋分辨的谱在它们下面不是不变的。
+        from unfoldfs.geometry import (SymmetryOps, ops_preserving_magnetization,
+                                       ops_preserving_plane)
+        ops_obj = SymmetryOps(np.asarray(ops),
+                              np.zeros((len(np.asarray(ops)), 3)))
+        plane_ops = ops_preserving_plane(ops_obj, 2,
+                                          float(d["kz_used"]))
+        plane_set = {tuple(int(x) for x in np.asarray(r).ravel())
+                     for r in np.asarray(plane_ops.rotations)}
+        cand = [(i, r) for i, r in enumerate(np.asarray(ops))
+                if tuple(int(x) for x in np.asarray(r).ravel())
+                in plane_set]
+        if d.get("nspin", 1) > 1:
+            m_hat = _mag_dir(getattr(args, "mag_dir", None))
+            mag_ops = ops_preserving_magnetization(
+                ops_obj, b_prim, m_hat,
+                allow_sign_flip=(spin is None))
+            mag_set = {tuple(int(x) for x in np.asarray(r).ravel())
+                       for r in np.asarray(mag_ops.rotations)}
+            cand = [(i, r) for i, r in cand
+                    if tuple(int(x) for x in np.asarray(r).ravel())
+                    in mag_set]
+        g["keep"] = np.asarray([i for i, _ in cand], dtype=int)
     n1, n2, fx, fy = d["n1"], d["n2"], d["fx"], d["fy"]
     e_f = d["e_f"]
     if args.method == "peak":
@@ -818,6 +852,8 @@ def main():
                     help="要画的 kz 切片(分数坐标, 1.0 = 2π/c); 默认中间那层")
     ap.add_argument("--spin", choices=["total", "0", "1"], default="total",
                     help="磁性算例: total=总谱, 0/1=自旋分辨(需 npz 里有 A_spinN)")
+    ap.add_argument("--mag-dir", default=None,
+                    help="磁性体系的磁化方向(x/y/z 或 ax,ay,az); 缺省 z")
     ap.add_argument("--nearest", action="store_true",
                     help="主峰取窗口内**离 E_F 最近**的局域极大(嵌套体系更跟得住)")
     ap.add_argument("--refine", type=int, default=0,
@@ -837,7 +873,9 @@ def main():
     if is_hexagonal_2d(b_prim):
         # 六方(论文图的老口径): BZ 截面就是那个精确六边形, 逐位不变
         hexv = bz_hexagon(b_prim)
-        geom = None
+        # 六方仍是旧口径(2D 折叠 + b_map=b2d), 但轨道平均的操作集合按
+        # "保持该切片平面"筛选(非磁性体系 = 全部操作 ⇒ 与旧口径逐位一致)
+        geom = {"keep": "auto"}
         xlab, ylab = LBL["x"][args.lang], LBL["y"][args.lang]
     else:
         # 任意晶系: BZ 截面 = 三维 WS 胞 ∩ 切片平面(角点精确),

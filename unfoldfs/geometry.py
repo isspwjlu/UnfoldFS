@@ -294,37 +294,90 @@ class SymmetryOps:
         return np.mod(k_prim @ rotation_inverse(r), 1.0)
 
 
-def ops_preserving_cartesian_direction(
-        ops: SymmetryOps, b_prim: np.ndarray,
-        m_hat=(0.0, 0.0, 1.0), tol: float = 1e-6) -> SymmetryOps:
-    """只保留把给定**笛卡尔方向**映到自身的操作(磁化方向保持)。
+def cartesian_rotations(ops: SymmetryOps, b_prim: np.ndarray) -> np.ndarray:
+    """点群操作在**笛卡尔**坐标下的矩阵。
 
-    磁性体系: 点群操作会把磁化方向 m 映到 ±m ⇒ 全点群轨道平均会把自旋↑
-    与自旋↓ 混在一起(铁磁体沿 z 时 48 个操作里有一半翻转 m)。自旋分辨的
-    谱函数只能在"**保持 m 的子群**"下对称化。
+    ``R_cart = A R A⁻¹``, 其中 ``A = 2π(B⁻¹)ᵀ`` 是实空间基矢(行向量约定)。
 
-    判据(分数基 → 笛卡尔): 笛卡尔向量 v 的分数坐标 s = v B⁻¹; 操作把 s
-    映到 s R⁻¹ ⇒ v' = s R⁻¹ B。方向保持 ⇔ v' = v。
+    ⚠ **不要在分数基上判断几何**: 分数基下的 R 不是正交阵(它只是整数阵),
+      而且 k 的 mod 1 包装会把**方向**的相等判断毁掉(方向不是格矢)。
+    """
+    b = np.asarray(b_prim, dtype=float)
+    a_mat = 2.0 * np.pi * np.linalg.inv(b).T
+    a_inv = np.linalg.inv(a_mat)
+    rot = np.asarray(ops.rotations, dtype=float)
+    return np.einsum("ij,njk,kl->nil", a_mat, rot, a_inv)
 
-    ⚠ **m → −m 的操作要排除**(判据取 +1 而不是 ±1): 铁磁态的磁化方向是
-    固定的, 把 m 映成 −m 的操作会把自旋↑的态映到自旋↓ ⇒ 不能用来平均
-    自旋分辨谱。总谱(↑+↓)不受影响 ⇒ 总谱仍用**完整点群**对称化。
+
+def ops_preserving_magnetization(ops: SymmetryOps, b_prim: np.ndarray,
+                                  m_hat=(0.0, 0.0, 1.0), *,
+                                  allow_sign_flip: bool = False,
+                                  tol: float = 1e-6) -> SymmetryOps:
+    """选出把**磁化方向**映到自身(可选反号)的操作。
+
+    ⚠ **磁矩是赝矢量**: 镜像(m→−m 的反射)会把磁矩**翻转** ⇒
+      ``m' = det(R)·R·m``, 不是 ``R·m``。用极向量判据会把"翻转磁矩的
+      镜面"当成保持磁化的操作 ⇒ 自旋分辨的谱被混在一起(实测 fcc 沿 z:
+      极向量判据选出 8 个操作, 其中 **4 个是翻转磁矩的镜面** ✗)。
+
+    * ``allow_sign_flip=False``(自旋分辨的谱): 要求 ``m' = +m`` ——
+      翻转磁矩的操作把自旋↑映到自旋↓ ⇒ 不能参与平均;
+    * ``allow_sign_flip=True``(自旋求和的**总谱**): 要求 ``m' = ±m`` ——
+      翻转磁矩的操作把 ↑ 映到 ↓, 但**总和不变** ⇒ 总谱可以在这个子群里
+      对称化。
+
+    ⚠ 磁化有序的态**不是**原胞点群的全部操作下的不变态(那些把 m 映到别的
+      方向的操作会把态映到另一个态)⇒ 总谱也**不能**用完整点群对称化。
     """
     b = np.asarray(b_prim, dtype=float)
     m = np.asarray(m_hat, dtype=float)
-    m = m / np.linalg.norm(m)
-    s = m @ np.linalg.inv(b)          # 笛卡尔方向 → 分数坐标
-    keep_r, keep_t = [], []
-    n_ops = int(np.asarray(ops.rotations).shape[0])
-    for i in range(n_ops):
-        s2 = np.mod(np.asarray(ops.apply(np.atleast_2d(s), i)), 1.0)[0]
-        v2 = s2 @ b
-        if np.linalg.norm(v2 - m) < tol:
-            keep_r.append(np.asarray(ops.rotations)[i])
-            keep_t.append(np.asarray(ops.translations)[i])
-    if not keep_r:
-        raise ValueError("没有保持该方向的操作 —— 检查点群与方向")
-    return SymmetryOps(np.array(keep_r), np.array(keep_t))
+    norm = float(np.linalg.norm(m))
+    if norm < 1e-12:
+        raise ValueError("磁化方向不能为零向量")
+    m = m / norm
+    r_cart = cartesian_rotations(ops, b)
+    keep = []
+    for i, rc in enumerate(r_cart):
+        det = float(np.linalg.det(rc))
+        m2 = det * (rc @ m)          # 赝矢量的变换
+        if np.linalg.norm(m2 - m) < tol:
+            keep.append(i)
+        elif allow_sign_flip and np.linalg.norm(m2 + m) < tol:
+            keep.append(i)
+    if not keep:
+        raise ValueError("没有保持该磁化方向的操作 —— 检查点群与方向")
+    rot = np.asarray(ops.rotations)[keep]
+    tra = np.asarray(ops.translations)[keep]
+    return SymmetryOps(rot, tra)
+
+
+def ops_preserving_plane(ops: SymmetryOps, plane_axis: int = 2,
+                          frac: float = 0.0, tol: float = 1e-8) -> SymmetryOps:
+    """选出把某个**分数坐标平面**映到自身的操作。
+
+    切片平面 = 分数坐标的第 ``plane_axis`` 个分量恒定 ⇒ 操作必须把该分量
+    映到 ±它(第三列 = ±e_axis)。
+
+    ``frac`` = 该分量在切片上的取值(分数坐标): 只有当 ``frac ≡ 0`` 或
+    ``frac ≡ 0.5`` 时, ``-frac ≡ frac`` ⇒ 反号也把切片映到自身; 其余取值
+    下只有 ``+e_axis`` 才行(把别的 kz 层的点混进来就等于把不同平面平均)。
+    """
+    axis = int(plane_axis)
+    sel = []
+    same = abs(frac - round(frac)) < tol
+    half = abs(abs(frac - round(frac)) - 0.5) < tol
+    for i, r in enumerate(np.asarray(ops.rotations)):
+        col = r[:, axis]
+        ok = (abs(float(col[axis]) - 1.0) < tol
+              and all(abs(float(col[j])) < tol for j in range(3) if j != axis))
+        if not ok and (same or half):
+            ok = (abs(float(col[axis]) + 1.0) < tol
+                  and all(abs(float(col[j])) < tol for j in range(3) if j != axis))
+        if ok:
+            sel.append(i)
+    rot = np.asarray(ops.rotations)[sel]
+    tra = np.asarray(ops.translations)[sel]
+    return SymmetryOps(rot, tra)
 
 
 def rotation_inverse(r: np.ndarray) -> np.ndarray:

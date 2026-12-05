@@ -33,7 +33,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(
 
 from unfoldfs.expand import point_group_orbits
 from unfoldfs.fs import dispersion
-from unfoldfs.geometry import primitive_symmetry_ops, read_poscar
+from unfoldfs.geometry import (primitive_symmetry_ops, read_poscar,
+                               reciprocal)
 
 
 def grid_frac_from_npz(d) -> np.ndarray:
@@ -65,20 +66,38 @@ def resymmetrize(path: str, prim_path: str, symprec: float) -> None:
     # npz 不存 n1/n2 —— 从 k_frac 每轴的均匀间距反推(2D kz=0 网格)
     kf = np.mod(np.asarray(d["k_frac"], dtype=float), 1.0)
     n1, n2 = _axis_n(kf[:, 0]), _axis_n(kf[:, 1])
-    if n1 * n2 != n_points:
-        raise ValueError(f"n1*n2 = {n1}*{n2} != A 的点数 {n_points} —— "
-                         "只支持 2D(kz=0) 的 npz")
-
-    # ⚠ npz 的 k_frac 是从 k_cart 反推的(write_spectral_npz), 带浮点噪声;
-    #   不量化的话 point_group_orbits 的容差匹配会失效(实测 96×96 网格数出
-    #   6679 条"轨道", 几乎每个点自成一轨)。吸附到最近的网格点后再分组。
+    n3 = _axis_n(kf[:, 2]) if kf.shape[1] > 2 else 1
+    if n1 * n2 * n3 != n_points:
+        raise ValueError(
+            f"n1*n2*n3 = {n1}*{n2}*{n3} != A 的点数 {n_points}")
     frac = (np.rint(kf[:, :2] * np.array([n1, n2])).astype(int)
             % np.array([n1, n2])) / np.array([n1, n2])
-    grid = np.column_stack([frac[:, 0], frac[:, 1], np.zeros(n_points)])
+    if n3 > 1:
+        frac3 = (np.rint(kf[:, 2] * n3).astype(int) % n3) / n3
+    else:
+        frac3 = np.zeros(n_points)
+    grid = np.column_stack([frac[:, 0], frac[:, 1], frac3])
 
     prim = read_poscar(prim_path)
     ops = primitive_symmetry_ops(prim, symprec)
-    orbits = point_group_orbits(grid, ops)
+    b_prim = np.asarray(reciprocal(prim.lattice), dtype=float)
+    # 磁性体系: 总谱用**余群**(m' = ±m), 自旋分辨的谱用**保持磁化方向**
+    # 的子群(m' = +m) —— 全点群会把自旋↑映到自旋↓。
+    nspin = 1
+    for key in d:
+        if key == "nspin":
+            nspin = int(np.asarray(d[key]).reshape(-1)[0])
+    co_ops = strict_ops = None
+    if nspin > 1:
+        from unfoldfs.geometry import ops_preserving_magnetization
+        co_ops = ops_preserving_magnetization(ops, b_prim, (0.0, 0.0, 1.0),
+                                               allow_sign_flip=True)
+        strict_ops = ops_preserving_magnetization(ops, b_prim, (0.0, 0.0, 1.0))
+        print(f"  磁性体系(nspin={nspin}): 总谱用余群 {len(co_ops.rotations)} 个"
+              f"操作, 自旋分辨的谱用保持磁化方向的 {len(strict_ops.rotations)} 个")
+    orbits = point_group_orbits(grid, co_ops if co_ops is not None else ops)
+    spin_orbits = (point_group_orbits(grid, strict_ops)
+                   if strict_ops is not None else None)
     n_op = int(np.asarray(ops.rotations).shape[0])
     print(f"{os.path.basename(path)}: {n_op} 个操作(symprec={symprec:g}), "
           f"{len(orbits)} 条轨道 / {n_points} 个点")
@@ -89,26 +108,49 @@ def resymmetrize(path: str, prim_path: str, symprec: float) -> None:
     fy = np.arange(n2) / n2
     a_ef_old = a[:, int(np.argmin(np.abs(np.asarray(d["e_grid"], float)
                                          - float(d["ef"]))))]
-    d_old, _ = dispersion(a_ef_old.reshape(n1, n2), ops, None, fx=fx, fy=fy)
+    if n3 > 1:
+        # 3D 网格: 切片上的 δ(R) 没有意义 ⇒ 在整个网格上量
+        from unfoldfs.cli import dispersion_3d
+        d_old, _ = dispersion_3d(kf, a_ef_old, co_ops if co_ops is not None
+                                 else ops)
+    else:
+        d_old, _ = dispersion(a_ef_old.reshape(n1, n2), ops, None,
+                               fx=fx, fy=fy)
 
     # 轨道平均(NaN 安全): 逐轨道、逐能量列求和再广播回成员
-    label = np.empty(n_points, dtype=int)
-    for oi, members in enumerate(orbits):
-        label[members] = oi
-    finite = np.isfinite(a)
-    sums = np.zeros((len(orbits), n_e))
-    cnt = np.zeros((len(orbits), n_e))
-    np.add.at(sums, label, np.where(finite, a, 0.0))
-    np.add.at(cnt, label, finite)
-    out = (sums / np.maximum(cnt, 1))[label]
-    out[~finite] = np.nan
+    def _average(field, orbits_):
+        finite = np.isfinite(field)
+        label = np.empty(n_points, dtype=int)
+        for oi, members in enumerate(orbits_):
+            label[members] = oi
+        sums = np.zeros((len(orbits_), field.shape[1]))
+        cnt = np.zeros((len(orbits_), field.shape[1]))
+        np.add.at(sums, label, np.where(finite, field, 0.0))
+        np.add.at(cnt, label, finite)
+        res = (sums / np.maximum(cnt, 1))[label]
+        res[~finite] = np.nan
+        return res
+
+    out = _average(a, orbits)
+    spin_out = {}
+    if spin_orbits is not None:
+        for key in list(d.keys()):
+            if key.startswith("A_spin"):
+                spin_out[key] = _average(np.asarray(d[key], dtype=float),
+                                         spin_orbits)
     # 整条轨道全 NaN 的成员保持 NaN(与 symmetrize_field 同口径): cnt==0 的
     # 轨道给 0 —— A 本身没有 NaN 时这一支不触发。
 
     a_ef_new = out[:, int(np.argmin(np.abs(np.asarray(d["e_grid"], float)
                                            - float(d["ef"]))))]
-    d_new, _ = dispersion(a_ef_new.reshape(n1, n2), ops, None, fx=fx, fy=fy)
-    print(f"  存储 A 在 {n_op} 操作下的 δ(R): {d_old:.4e} -> {d_new:.4e}")
+    if n3 > 1:
+        from unfoldfs.cli import dispersion_3d
+        d_new, _ = dispersion_3d(kf, a_ef_new, co_ops if co_ops is not None
+                                 else ops)
+    else:
+        d_new, _ = dispersion(a_ef_new.reshape(n1, n2), ops, None,
+                              fx=fx, fy=fy)
+    print(f"  存储 A 在 {len(orbits) and len(co_ops.rotations) if co_ops is not None else n_op} 个操作下的 δ(R): {d_old:.4e} -> {d_new:.4e}")
     if d_new > 1e-9:
         print("  ⚠ 对称化后 δ(R) 未到机器零 —— 操作没有把网格映到自身, "
               "检查网格类型(Gamma/MP)与 ops", file=sys.stderr)
@@ -119,6 +161,8 @@ def resymmetrize(path: str, prim_path: str, symprec: float) -> None:
         shutil.copy2(path, bak)
         print(f"  备份: {bak}")
     d["A"] = out.astype(a.dtype)
+    for key, val in spin_out.items():
+        d[key] = val.astype(np.asarray(d[key], dtype=float).dtype)
     d["resymmetrized"] = np.array(True)
     d["resymmetrize_symprec"] = np.float64(symprec)
     orig = d.get("symprec", None)
