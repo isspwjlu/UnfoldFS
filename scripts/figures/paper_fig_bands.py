@@ -351,43 +351,46 @@ def build(ef, prim_dat, unfold_dats, titles, labels, out, png=None,
             # **全部**展开态(含副本), 与图注 "the unfolded state that
             # matches it best" 一致; 这里的 w 不参与该计算。
             figs[i] = (title, (d, e, w))
-            continue
-        if color_by == "offset":
-            wcol = offset_colors(e, ep)
-            finite = wcol[np.isfinite(wcol)]
-            vmax = float(np.quantile(finite, 0.98)) if finite.size else 1.0
-            pnorm = matplotlib.colors.Normalize(0.0, max(vmax, 1e-3))
-            cmap = CMAP_OFFSET
-        elif color_by == "highlight":
-            # 颜色 = "这个展开态离最近原胞带有多远"(重合=亮, 副本=暗)。
-            # 这样 (b)(c) 里**原胞的带与副本都能看见**, 且一眼分得开。
-            wcol = highlight_colors(e, ep)
-            pnorm = matplotlib.colors.Normalize(0.0, 1.0)
-            cmap = CMAP_HL[hl_cmap]
-        elif color_by == "turbo_bg":
-            # turbo 全部色彩原样保留, 只把最低端(背景)换成 --bg-color;
-            # 可再把中段的蓝压暗(--dim-blue), 让带芯成为视觉主体。
-            cmap = turbo_with_bg(bg_color, bg_blend)
-            if dim_blue < 1.0:
-                cmap = turbo_dim_blue(dim_blue)
-        heatmap_panel(ax, d, e, w, ef, lo_abs, hi_abs, sigma, cmap=cmap,
-                      rasterized=True, norm=pnorm, wcol=wcol)
-        if overlay_prim:
-            # 把**原胞**的带叠在展开图上: 读者看到每条原胞的带都被一条亮带
-            # 覆盖 ⇒ "原胞的带被重建出来了"; 多出来的是同一组带的平移副本。
-            keep = np.concatenate([[True], np.diff(dp) > 0])
-            # folded 模式下图里已经有大量副本线 ⇒ 原胞带线改**细虚线**,
-            # 只作位置参考, 不与副本抢视觉。
-            if color_by in ("folded", "folded_ind"):
-                style = dict(color="w", linewidth=0.8, alpha=0.9, zorder=4)
-            else:
-                style = dict(color="w", linewidth=0.9, alpha=0.95, zorder=5,
-                             solid_capstyle="round")
-            for b in range(ep.shape[0]):
-                eb = ep[b, keep] - ef
-                m = np.isfinite(eb)
-                if m.sum() >= 2:
-                    ax.plot(dp[keep][m], eb[m], **style)
+        else:
+            if color_by == "offset":
+                wcol = offset_colors(e, ep)
+                finite = wcol[np.isfinite(wcol)]
+                vmax = float(np.quantile(finite, 0.98)) if finite.size else 1.0
+                pnorm = matplotlib.colors.Normalize(0.0, max(vmax, 1e-3))
+                cmap = CMAP_OFFSET
+            elif color_by == "highlight":
+                # 颜色 = "这个展开态离最近原胞带有多远"(重合=亮, 副本=暗)。
+                # 这样 (b)(c) 里**原胞的带与副本都能看见**, 且一眼分得开。
+                wcol = highlight_colors(e, ep)
+                pnorm = matplotlib.colors.Normalize(0.0, 1.0)
+                cmap = CMAP_HL[hl_cmap]
+            elif color_by == "turbo_bg":
+                # turbo 全部色彩原样保留, 只把最低端(背景)换成 --bg-color;
+                # 可再把中段的蓝压暗(--dim-blue), 让带芯成为视觉主体。
+                cmap = turbo_with_bg(bg_color, bg_blend)
+                if dim_blue < 1.0:
+                    cmap = turbo_dim_blue(dim_blue)
+            heatmap_panel(ax, d, e, w, ef, lo_abs, hi_abs, sigma, cmap=cmap,
+                          rasterized=True, norm=pnorm, wcol=wcol)
+            if overlay_prim:
+                # 把**原胞**的带叠在展开图上: 读者看到每条原胞的带都被一条亮带
+                # 覆盖 ⇒ "原胞的带被重建出来了"; 多出来的是同一组带的平移副本。
+                keep = np.concatenate([[True], np.diff(dp) > 0])
+                # folded 模式下图里已经有大量副本线 ⇒ 原胞带线改**细虚线**,
+                # 只作位置参考, 不与副本抢视觉。
+                if color_by in ("folded", "folded_ind"):
+                    style = dict(color="w", linewidth=0.8, alpha=0.9, zorder=4)
+                else:
+                    style = dict(color="w", linewidth=0.9, alpha=0.95, zorder=5,
+                                 solid_capstyle="round")
+                for b in range(ep.shape[0]):
+                    eb = ep[b, keep] - ef
+                    m = np.isfinite(eb)
+                    if m.sum() >= 2:
+                        ax.plot(dp[keep][m], eb[m], **style)
+        # 面板标题与 k 路径标记对**所有**展开面板生效 —— 2026-12-05 修复:
+        # 旧代码 folded 分支里 continue 跳过了这两行, (b)(c) 因此既没有
+        # 面板标题也没有 Γ/M/K 高对称点标记(只有 (a)(d) 有)。
         ax.set_title(f"({S.letter(i + 1)}) {title}", fontsize=S.FS_TITLE)
         kpath_marks(ax, labels, dark=True)
 

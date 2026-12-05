@@ -43,7 +43,7 @@ python "$HERE/paper_fig_bands.py" --ef -1.501418 \
   --prim-dat tas2_prim.dat --unfold tas2_full_sc_pw.dat,tas2_full_scsqrt3_pw.dat \
   --titles "$TAS_TITLE" --labels '$\Gamma$:0,M:1.0781,K:1.7005,$\Gamma$:2.9453' \
   --out "$OUT/fig1_bands.pdf" --png "$OUT/fig1_bands.png" \
-  --e-min -4.2 --e-max 1.0 --sigma 0.05 --color-by folded --height 3.6
+  --e-min -4.2 --e-max 1.0 --sigma 0.05 --color-by folded --height 2.6
 
 # --------------------------------------------------------------- 图 1 协变性
 python "$HERE/paper_fig_pw_covariance.py" \

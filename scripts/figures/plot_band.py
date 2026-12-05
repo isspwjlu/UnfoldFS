@@ -170,34 +170,6 @@ def heatmap_panel(ax, dist, en, w, e_f, lo, hi, sigma, cmap="jet",
     return im
 
 
-def track_bands(en):
-    """沿路径把**按能量排序**的带号还原成**物理带**。
-
-    展开结果里每条带的能量按能量升序排列 ⇒ 能级交叉处**带号会重排**: 同一条
-    物理带在相邻路径点上可能占不同的带号。直接按带号判定主带/副本, 就会在
-    交叉处出现"点状"锯齿。
-
-    这里逐路径点做**全局最优匹配**(匈牙利算法, 最小化能量差), 把带号重排成
-    物理带。实测 1T-TaS2 3x1x1: 重排前物理带能量跳变 max 15.8 eV(带号跳错),
-    重排后 max 0.42 eV(真实色散的平滑度)。
-
-    返回 (phys, wphys): 形状与 en 相同, 第 p 行是第 p 条物理带。
-    """
-    from scipy.optimize import linear_sum_assignment
-    en = np.asarray(en, dtype=float)
-    n_band, n_k = en.shape
-    track = np.zeros((n_band, n_k), dtype=int)
-    track[:, 0] = np.arange(n_band)
-    for i in range(1, n_k):
-        cost = np.abs(en[:, i - 1][:, None] - en[:, i][None, :])
-        _, col = linear_sum_assignment(cost)
-        track[:, i] = col
-    phys = np.zeros_like(en)
-    for i in range(n_k):
-        phys[track[:, i], i] = en[:, i]
-    return phys
-
-
 def _display_cols(ax, d_cols_size, floor=384, cap=2400):
     """显示网格的列数: 与**栅格宽度**匹配。
 

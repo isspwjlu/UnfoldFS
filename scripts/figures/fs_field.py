@@ -362,12 +362,16 @@ def rebuild_a(d, e_grid):
 
 
 def fs_from_field(a, e_grid, e_f, b2d, b1, b2, ops, blur=1.0, mask=0.25,
-                   sigma_cells=1.5, wmin=0.02):
+                  sigma_cells=1.5, wmin=0.02, sigma=0.06):
     """从**给定的** A(k,E) 场提取费米面 —— 与 ``plot_fs.panel_data`` 同一口径。
+
+    ``sigma``: 展开时用的高斯宽度(eV), 主峰加权平均的邻域尺度 —— **应传
+    npz 里的 ``sigma``, 不要用默认值**(旧版在这里硬编码 0.06, 换了 σ 的
+    数据会静默用错邻域; npz 自带这个值)。
 
     返回 (segs, a_at_ef)。
     """
-    e_star = P.peak_energy_field(a, e_grid, e_f, 0.06)
+    e_star = P.peak_energy_field(a, e_grid, e_f, sigma)
     e_star = P.symmetrize(e_star, ops, a.shape[0], a.shape[1])
     if blur > 0:
         e_star = P.blur_cartesian(e_star, b2d, blur)
