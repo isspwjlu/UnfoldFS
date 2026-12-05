@@ -26,7 +26,8 @@ import numpy as np
 ROOT = pathlib.Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(ROOT))
 
-from unfoldfs.expand import ExpandedData                      # noqa: E402
+from unfoldfs.expand import (ExpandedData,                    # noqa: E402
+                         build_spectral_function)
 from unfoldfs.fsout import write_spectral_npz                 # noqa: E402
 from unfoldfs.geometry import reciprocal, read_poscar        # noqa: E402
 from unfoldfs.grid import GridSpec                            # noqa: E402
@@ -82,11 +83,38 @@ def main() -> None:
     spec = GridSpec(p=(1, 1, 1), grid_type="gamma", shift=(0.0, 0.0, 0.0))
     expanded = ExpandedData(k_cart=k_cart, band_e=band_e, band_w=band_w,
                             valid=valid, spec=spec)
+
+    # 磁性: 原胞的**自旋分辨**参考谱。每个自旋单独取自己的带构造 A_s,
+    # 这样 fs --spin up/down 可以直接与展开结果逐点对照。
+    spectra = {}
+    spin_lab = getattr(band, "band_spin", None)
+    if spin_lab is not None:
+        spin_lab = np.asarray(spin_lab)
+        keep_all = np.zeros((n_points, nb), dtype=bool)
+        for i in range(n_points):
+            d = _periodic_dist(kf, k_frac_ref[i])
+            j = int(np.argmin(d))
+            keep_all[i] = spin_lab[j] == 0
+        for s in (0, 1):
+            m = (spin_lab == s)
+            keep = np.zeros((n_points, nb), dtype=bool)
+            for i in range(n_points):
+                d = _periodic_dist(kf, k_frac_ref[i])
+                j = int(np.argmin(d))
+                keep[i] = m[j]
+            exp_s = ExpandedData(k_cart=k_cart,
+                                 band_e=np.where(keep, band_e, np.inf),
+                                 band_w=np.where(keep, band_w, 0.0),
+                                 valid=keep, spec=spec)
+            spectra[s] = build_spectral_function(exp_s, e_grid, sigma)
+
     write_spectral_npz(args.out, expanded, b_prim, args.ef,
                        vbm=float("nan"), cbm=float("nan"), e_grid=e_grid,
-                       sigma=sigma)
-    print("已写出 %s (%d 个网格点, %d 条带, 权重 = 1)"
-          % (args.out, n_points, nb))
+                       sigma=sigma,
+                       spectral_by_spin=spectra or None)
+    print("已写出 %s (%d 个网格点, %d 条带, 权重 = 1%s)"
+          % (args.out, n_points, nb,
+             ", 含 %d 套自旋分辨谱" % len(spectra) if spectra else ""))
 
 
 if __name__ == "__main__":

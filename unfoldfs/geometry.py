@@ -24,7 +24,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 from fractions import Fraction
-from typing import Tuple
+from typing import List, Tuple
 
 import numpy as np
 
@@ -111,6 +111,46 @@ def reciprocal(lattice: np.ndarray) -> np.ndarray:
         np.cross(lattice[2], lattice[0]),
         np.cross(lattice[0], lattice[1]),
     ]) / vol
+
+
+def reciprocal_inplane(lattice: np.ndarray) -> np.ndarray:
+    """面内倒格矢的 2×2 基(行向量, 含 2π)。
+
+    ⚠ **不能直接切 ``reciprocal(lattice)[:2, :2]``**: 对 fcc 原胞那样切会得到
+    一个**奇异**的 2×2 块(行列式 0) ⇒ 面内分数坐标到笛卡尔的映射退化,
+    模糊核的支撑集算出天文数字而挂死。六方晶格恰好非奇异, 所以这个坑在
+    之前的六方算例里没有暴露。
+
+    做法: 在倒格矢的整数组合里找 z 分量为 0 的面内矢量, 取两个线性无关的。
+    对六方晶格, b1、b2 本身就在面内 ⇒ 结果与直接切片**完全一致**。
+    """
+    b = np.asarray(reciprocal(lattice), dtype=float)
+    # 优先用原来的前两行: 六方晶格它们本来就在面内 ⇒ 与旧行为逐位一致
+    if (abs(b[0, 2]) < 1e-8 and abs(b[1, 2]) < 1e-8
+            and abs(np.linalg.det(b[:2, :2])) > 1e-8):
+        return b[:2, :2].copy()
+    cands: List[np.ndarray] = []
+    for p in range(-3, 4):
+        for q in range(-3, 4):
+            for r in range(-3, 4):
+                if p == 0 and q == 0 and r == 0:
+                    continue
+                v = p * b[0] + q * b[1] + r * b[2]
+                if abs(v[2]) > 1e-8 or np.linalg.norm(v[:2]) < 1e-8:
+                    continue
+                cands.append(v)
+    if len(cands) < 2:
+        raise ValueError("找不到两个独立的面内倒格矢(晶格退化?)")
+    base = [cands[0]]
+    for v in cands[1:]:
+        m = np.array([[base[0][0], base[0][1]], [v[0], v[1]]])
+        if abs(np.linalg.det(m)) > 1e-8:
+            base.append(v)
+            break
+    if len(base) < 2:
+        raise ValueError("面内倒格矢基不独立(晶格退化?)")
+    # 只取面内(xy)分量 ⇒ 2×2
+    return np.array([[v[0], v[1]] for v in base], dtype=float)
 
 
 def read_transmat(path: str) -> np.ndarray:

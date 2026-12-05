@@ -49,11 +49,11 @@ from typing import Optional, Tuple
 import numpy as np
 
 __all__ = ["BandData", "read_eigenval", "read_doscar_fermi",
-           "SPIN_LAYOUT_PLAIN", "SPIN_LAYOUT_SPLIT", "SPIN_LAYOUT_INLINE"]
+           "SPIN_LAYOUT_PLAIN", "SPIN_LAYOUT_SPLIT", "SPIN_LAYOUT_PAIRED"]
 
 SPIN_LAYOUT_PLAIN = "plain"    # 非自旋
 SPIN_LAYOUT_SPLIT = "split"    # 上下两段(每行 1 个自旋的能量)
-SPIN_LAYOUT_INLINE = "inline"  # 每行含两个自旋
+SPIN_LAYOUT_PAIRED = "paired"  # 每行含两个自旋的能量(VASP 6.6 实测)
 
 
 @dataclass(frozen=True)
@@ -226,15 +226,21 @@ def _detect_layout(band_rows: list[list[str]], nbands_hdr: int,
                 f"EIGENVAL 第一个 k 块有 {nl} 条带, 头部声明 NBANDS={nbands_hdr}: {path}")
         return SPIN_LAYOUT_PLAIN, nl, nl, nf == 3
     if nf == 1:
-        # 每行一个能量 —— 上下两段(共线 ISPIN=2 或非共线 LNONCOLLINEAR)
+        # 每行一个能量 —— 上下两段(部分 VASP 版本的磁性写法)
         if nl % 2 != 0:
             raise ValueError(
                 f"EIGENVAL 第一个 k 块有 {nl} 行(每行 1 个能量), 不是偶数 —— "
                 f"无法分成两个自旋分量: {path}")
         return SPIN_LAYOUT_SPLIT, nl, nl, False
-    if nf in (4, 5):
-        # 每行含两个自旋 ⇒ 行数 = 每自旋带数, 总带数 = 2×行数
-        return SPIN_LAYOUT_INLINE, nl, 2 * nl, True
+    if nf == 5 and _looks_like_band_no(band_rows[0]):
+        # **实测 VASP 6.6 的磁性格式**: 每行 = (带号, E↑, E↓, m↑, m↓)
+        # —— 两个自旋分量的能量在同一行, 后两个数是**磁矩**(不是占据数!)。
+        # 带轴总长度 = 2×行数: 前半是 E↑ 列(自旋 0), 后半是 E↓ 列(自旋 1)。
+        # ⚠ 不能把 m↑/m↓ 当占据数 —— 它们的量级任意、可正可负。
+        return SPIN_LAYOUT_PAIRED, nl, 2 * nl, False
+    if nf == 4 and _looks_like_band_no(band_rows[0]):
+        # 带号 + 两个能量(无磁矩): 与 PAIRED 同结构, 只是少了磁矩列
+        return SPIN_LAYOUT_PAIRED, nl, 2 * nl, False
     raise ValueError(
         f"EIGENVAL 带行的字段数 {nf} 不受支持(支持 1/2/3/4/5) —— "
         f"布局无法判定: {path}")
@@ -278,10 +284,10 @@ def read_eigenval(path: str) -> BandData:
         _fill_rows(rows, layout, n_total, ik, energies, occupations,
                    band_spin, band_in_spin, has_occ, path)
     nspin = 2 if layout != SPIN_LAYOUT_PLAIN else 1
-    if layout == SPIN_LAYOUT_PLAIN and ispin != 1:
-        raise ValueError(
-            f"EIGENVAL 的 ISPIN={ispin} 但带行结构是非自旋的(每行 3 字段) —— "
-            f"自旋分量与文件结构不符, 拒绝解析: {path}")
+    # ⚠ **不用 EIGENVAL 头里的 ISPIN 判断磁性**: 实测 VASP 6.6 的共线计算
+    # (OUTCAR 明确写 ISPIN=2, LNONCOLLINEAR=F)的 EIGENVAL 第 1 行是
+    # ``2 2 1 2`` —— 与"头 = NIONS NIONS ISPIN ISYM"的传闻**不符**。
+    # ⇒ 磁性一律按**块结构**(行数 + 字段数)判定, 头字段只作参考。
     return BandData(kpoints, energies, occupations, float("nan"),
                      nspin=nspin, band_spin=band_spin,
                      band_index_in_spin=band_in_spin, layout=layout,
@@ -342,21 +348,20 @@ def _fill_rows(rows, layout, n_total, ik, energies, occupations,
             band_spin[ik, ib] = spin
             band_in_spin[ik, ib] = b
         return
-    # INLINE: 每行含两个自旋
+    # PAIRED: 每行 = (带号, E↑, E↓, m↑, m↓) —— 两个自旋的能量在同一行。
+    # 带轴**分两段**: 前 nl 条是自旋 0(E↑ 列), 后 nl 条是自旋 1(E↓ 列)。
+    # ⚠ 后两个数是**磁矩**(量级任意、可正可负), 不是占据数 ⇒ 不进占据。
+    half = n_total // 2
     for ib, r in enumerate(rows):
         base = 1 if len(r) == 5 else 0     # 5 字段时首字段是带号
         e0 = _num(r[base], "能量")
-        o0 = _num(r[base + 1], "占据数") if has_occ and len(r) > base + 1 else 0.0
-        e1 = _num(r[base + 2], "能量")
-        o1 = _num(r[base + 3], "占据数") if has_occ and len(r) > base + 3 else 0.0
-        energies[ik, 2 * ib] = e0
-        occupations[ik, 2 * ib] = o0
-        energies[ik, 2 * ib + 1] = e1
-        occupations[ik, 2 * ib + 1] = o1
-        band_spin[ik, 2 * ib] = 0
-        band_in_spin[ik, 2 * ib] = ib
-        band_spin[ik, 2 * ib + 1] = 1
-        band_in_spin[ik, 2 * ib + 1] = ib
+        e1 = _num(r[base + 1], "能量")
+        energies[ik, ib] = e0
+        energies[ik, half + ib] = e1
+        band_spin[ik, ib] = 0
+        band_in_spin[ik, ib] = ib
+        band_spin[ik, half + ib] = 1
+        band_in_spin[ik, half + ib] = ib
 
 
 def read_doscar_fermi(path: str) -> float:

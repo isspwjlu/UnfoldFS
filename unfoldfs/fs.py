@@ -142,7 +142,8 @@ def crest_field(a: np.ndarray, e_grid: np.ndarray, e_f: float, sigma: float,
                 max_shift: float = DEFAULT_MAX_SHIFT_EV,
                 min_weight_frac: float = DEFAULT_MIN_WEIGHT_FRAC,
                 b2d: Optional[np.ndarray] = None,
-                blur_cells: float = 0.0) -> np.ndarray:
+                blur_cells: float = 0.0,
+                b3d: Optional[np.ndarray] = None) -> np.ndarray:
     """每个 k 上 A(k,·) 在 E_F 附近**主峰**的能量 E*(k), 并过三道闸门。
 
     参数
@@ -200,7 +201,9 @@ def crest_field(a: np.ndarray, e_grid: np.ndarray, e_f: float, sigma: float,
     # (笛卡尔核 ⇒ 严格对称)。**顺序与论文一致: 先模糊, 再过闸门**。
     if blur_cells and b2d is not None:
         e_star = blur_cartesian(e_star, np.asarray(b2d, dtype=float),
-                               float(blur_cells))
+                               float(blur_cells),
+                               b3d=None if b3d is None
+                               else np.asarray(b3d, dtype=float))
 
     # 闸门②③
     keep = is_peak & (np.abs(e_star - e_f) <= max_shift)
@@ -689,11 +692,18 @@ def lattice_kernel(b2d: np.ndarray, sigma: float,
     # 用 |b1| 会在斜交/各向异性的倒格矢基上截断核(破坏严格的点群协变)。
     sigma_min = float(np.linalg.svd(np.asarray(b2d, dtype=float),
                                     compute_uv=False).min())
-    r_max = int(np.ceil(rmax * sigma / sigma_min)) + 1
+    # ⚠ r_max 必须有上限: 若 b2d 接近奇异(面内倒格矢基选错), r_max 会算出
+    #   天文数字而挂死。宁可核小一点, 也不能让一次运行永不返回。
+    r_max = int(np.ceil(rmax * sigma / max(sigma_min, 1e-6))) + 1
+    r_max = int(min(max(r_max, 1), 64))
     di, dj, w = [], [], []
+    b_mat = np.asarray(b2d, dtype=float)
+    is3d = b_mat.shape[0] == 3
     for a in range(-r_max, r_max + 1):
         for b in range(-r_max, r_max + 1):
-            d = np.array([a, b], dtype=float) @ b2d
+            # 3D 倒格矢时偏移是 (a, b, 0) ⇒ 距离按 3D 算(面内切块对 fcc 奇异)
+            off = np.array([a, b, 0.0] if is3d else [a, b], dtype=float)
+            d = off @ b_mat
             r = float(np.linalg.norm(d))
             if r <= rmax * sigma:
                 di.append(a)
@@ -704,7 +714,7 @@ def lattice_kernel(b2d: np.ndarray, sigma: float,
 
 
 def blur_cartesian(field: np.ndarray, b2d: np.ndarray, sigma_cells: float,
-                   rmax: float = 3.0) -> np.ndarray:
+                   rmax: float = 3.0, b3d: Optional[np.ndarray] = None) -> np.ndarray:
     """笛卡尔等距高斯模糊(周期边界, NaN 安全)⇒ 保持点群协变。
 
     ⚠ **必须做这一步**: 脊顶场 E*(k) 在"主峰换带"处会**跳变**(不同的 k 上
@@ -714,7 +724,11 @@ def blur_cartesian(field: np.ndarray, b2d: np.ndarray, sigma_cells: float,
     核的支撑集按**笛卡尔距离**选(不是分数坐标里的方窗)⇒ 严格协变。
     """
     h = float(np.linalg.norm(b2d[0]))
-    di, dj, w = lattice_kernel(b2d, sigma_cells * h, rmax)
+    # 核的支撑集: 若 b2d 接近奇异(面内切块对 fcc 就是), 支撑集会算成天文
+    # 数字。给出完整 3D 倒格矢时, 偏移 (a,b) 的距离按 **3D** 算 ⇒ 非奇异。
+    # 对六方晶格 b1、b2 的 z 分量为 0 ⇒ 与只用 b2d **逐位一致**。
+    b_kernel = b3d if b3d is not None else b2d
+    di, dj, w = lattice_kernel(b_kernel, sigma_cells * h, rmax)
     num = np.zeros_like(field)
     den = np.zeros_like(field)
     for a, b, wt in zip(di, dj, w):

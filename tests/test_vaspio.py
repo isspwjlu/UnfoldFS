@@ -81,15 +81,23 @@ def _eigenval_with_ispin(tmp_path, ispin):
     return path
 
 
-def test_read_eigenval_rejects_spin_polarized_ispin2(tmp_path):
-    """ISPIN=2 的带行是 5 个字段(E↑ occ↑ E↓ occ↓)。
+def test_read_eigenval_ignores_the_ispin_header_field(tmp_path):
+    """EIGENVAL 头里的 ISPIN **不可信**, 磁性一律按块结构判定。
 
-    按 3 字段解析会把自旋下半静默丢掉, 而 energies/occupations 看起来却是完整的
-    -> 必须显式报错。
+    实测: VASP 6.6 的共线计算 (OUTCAR 明确写 ISPIN=2, LNONCOLLINEAR=F)
+    的 EIGENVAL 第 1 行是 ``2 2 1 2`` —— 与"头 = NIONS NIONS ISPIN ISYM"
+    的传闻不符。因此解析器不看头的第 3 个字段, 而是按每个 k 块的行数与
+    每行字段数判定磁性。
     """
-    path = _eigenval_with_ispin(tmp_path, 2)
-    with pytest.raises(ValueError, match="ISPIN"):
-        read_eigenval(str(path))
+    # 把头的第 3 个字段改成 1(真实磁性文件就是这样), 带行保持非自旋的 3 字段
+    path = _eigenval_with_ispin(tmp_path, 1)
+    band = read_eigenval(str(path))
+    assert band.nspin == 1                      # 3 字段 => 非自旋
+    # 改成 2 也不改变判定(仍按块结构)
+    path2 = _eigenval_with_ispin(tmp_path, 2)
+    band2 = read_eigenval(str(path2))
+    assert band2.nspin == 1
+    assert band2.energies.shape == band.energies.shape
 
 
 def test_read_eigenval_rejects_band_index_misalignment(tmp_path):

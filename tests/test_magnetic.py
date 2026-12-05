@@ -21,7 +21,7 @@ import pytest
 
 from unfoldfs.geometry import Transform, reciprocal
 from unfoldfs.unfold import unfold_supercell_plane_waves
-from unfoldfs.vaspio import (SPIN_LAYOUT_INLINE, SPIN_LAYOUT_PLAIN,
+from unfoldfs.vaspio import (SPIN_LAYOUT_PAIRED, SPIN_LAYOUT_PLAIN,
                               SPIN_LAYOUT_SPLIT, read_eigenval)
 from unfoldfs.wfc import _plane_waves_on_grid, minimum_fft_grid
 
@@ -54,13 +54,15 @@ def _write_eigenval(path, kpoints, energies, occupations, ispin, nbands_hdr,
         elif layout == SPIN_LAYOUT_SPLIT:
             for ib in range(energies.shape[1]):
                 lines.append("  %12.6f" % energies[ik, ib])
-        elif layout == SPIN_LAYOUT_INLINE:
+        elif layout == SPIN_LAYOUT_PAIRED:
+            # 真实 VASP 6.6 磁性格式: 每行 (带号, E↑, E↓, m↑, m↓)
+            # energies 的带轴分两段: 前半 E↑(自旋0), 后半 E↓(自旋1)
+            half = energies.shape[1] // 2
             for ib in range(nbands_hdr):
                 lines.append("  %5d %12.6f %12.6f %12.6f %12.6f"
                              % (ib + 1,
-                                energies[ik, 2 * ib], occupations[ik, 2 * ib],
-                                energies[ik, 2 * ib + 1],
-                                occupations[ik, 2 * ib + 1]))
+                                energies[ik, ib], energies[ik, half + ib],
+                                1.0, 1.0))
     with open(path, "w", encoding="utf-8") as fh:
         fh.write("\n".join(lines) + "\n")
 
@@ -267,24 +269,30 @@ def test_eigenval_plain_layout_unchanged(tmp_path):
     assert np.allclose(band.energies, energies)
 
 
-def test_eigenval_inline_layout(tmp_path):
-    """每行含两个自旋(带号 + E↑ occ↑ E↓ occ↓) -> 总带数 = 2×行数。"""
+def test_eigenval_paired_layout_real_vasp_format(tmp_path):
+    """真实 VASP 6.6 磁性格式: 每行 (带号, E↑, E↓, m↑, m↓)。
+
+    带轴**分两段**: 前半 E↑(自旋 0), 后半 E↓(自旋 1) —— 与 WAVECAR 的
+    (自旋分量, 带) 布局一一对应。
+    """
     nbands = 2
     k_fracs = np.array([[0.0, 0.0, 0.0]])
     energies = np.zeros((1, 2 * nbands))
-    occupations = np.ones((1, 2 * nbands))
+    occupations = np.zeros((1, 2 * nbands))
     for ib in range(nbands):
-        energies[0, 2 * ib] = -5.0 + ib
-        energies[0, 2 * ib + 1] = -4.0 + ib
+        energies[0, ib] = -5.0 + ib            # 自旋 0 (E↑ 列)
+        energies[0, nbands + ib] = -4.0 + ib    # 自旋 1 (E↓ 列)
     p = tmp_path / "EIGENVAL"
-    _write_eigenval(p, k_fracs, energies, occupations, ispin=2,
-                    nbands_hdr=nbands, layout=SPIN_LAYOUT_INLINE)
+    _write_eigenval(p, k_fracs, energies, occupations, ispin=1,
+                    nbands_hdr=nbands, layout=SPIN_LAYOUT_PAIRED)
     band = read_eigenval(str(p))
     assert band.nspin == 2
-    assert band.layout == SPIN_LAYOUT_INLINE
+    assert band.layout == SPIN_LAYOUT_PAIRED
     assert np.allclose(band.energies, energies)
-    assert np.all(band.band_spin[0, 0::2] == 0)
-    assert np.all(band.band_spin[0, 1::2] == 1)
+    assert np.all(band.band_spin[0, :nbands] == 0)
+    assert np.all(band.band_spin[0, nbands:] == 1)
+    # 磁性 EIGENVAL 不含占据数(第 3、4 个数是磁矩) ⇒ 占据必须为 0
+    assert np.all(band.occupations == 0.0)
 
 
 def test_eigenval_rejects_unknown_layout(tmp_path):
