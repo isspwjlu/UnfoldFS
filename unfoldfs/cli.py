@@ -46,9 +46,10 @@ from .fsout import (band_edges, has_fermi_crossing, make_e_grid,
                     select_fermi_energy, write_bxsf,
                     write_cube, write_fermisurfer_bands,
                     write_spectral_npz)
-from .geometry import (common_symmetry_ops_detailed, primitive_symmetry_ops,
-                       read_poscar, read_transmat, reciprocal,
-                       reciprocal_inplane, resolve_transform)
+from .geometry import (SymmetryOps, common_symmetry_ops_detailed,
+                       ops_preserving_cartesian_direction,
+                       primitive_symmetry_ops, read_poscar, read_transmat,
+                       reciprocal, reciprocal_inplane, resolve_transform)
 from .grid import (GridSpec, build_grid_map, choose_grid_points,
                    filter_ops_by_grid_detailed, load_grid_map,
                    primitive_grid_points, save_grid_map, write_kpoints)
@@ -452,7 +453,7 @@ def _print_convention_line(unfolded, det: int) -> None:
 def _write_spectral_npz(path: str, expanded, b_prim: np.ndarray, e_f: float, *,
                         vbm: float, cbm: float, e_grid: np.ndarray, sigma: float,
                         symmetrize=None, ops=None, provenance=None,
-                        spin_expanded=None) -> None:
+                        spin_expanded=None, spin_ops=None) -> None:
     """写 ``A(k,E).npz``; 给定 ``symmetrize`` 时把文件里的 A 换成**对称化后**的。
 
     ``fsout.write_spectral_npz`` 自己从 ``expanded`` 重算 A(k,E) —— 而对称化是
@@ -467,14 +468,21 @@ def _write_spectral_npz(path: str, expanded, b_prim: np.ndarray, e_f: float, *,
     ``expand.symmetrize_spectral_function``)。
 
     ``spin_expanded``: {自旋号: ExpandedData} —— 磁性体系的自旋分辨谱函数
-    (每个自旋**单独**合并得到)。它们与总谱一样做对称化。
+    (每个自旋**单独**合并得到)。
+
+    ``spin_ops``: 自旋分辨谱用的对称操作(缺省 = 不对称化)。磁性体系必须给
+    **保持磁化方向**的子群: 全点群里有把磁化方向翻转的操作, 它们把自旋↑的
+    态映到自旋↓ ⇒ 平均等于把两个自旋混在一起(实测: 脊顶场碎裂, 提不出
+    费米面)。
     """
     spin_spectra = {}
     if spin_expanded:
         for s, exp_s in spin_expanded.items():
             a_s = build_spectral_function(exp_s, e_grid, sigma)
-            # ⚠ 自旋分辨的谱函数**不做**对称化: 点群操作会把自旋↑的态映到
-            #   自旋↓ ⇒ 对称化会把两个自旋混在一起。
+            # ⚠ 自旋分辨的谱函数只能用**保持磁化方向**的子群对称化
+            if spin_ops is not None and symmetrize is not None:
+                a_s = symmetrize_spectral_function(a_s, symmetrize,
+                                                    ops=spin_ops)
             spin_spectra[int(s)] = a_s
     write_spectral_npz(path, expanded, b_prim, e_f, vbm=vbm, cbm=cbm,
                        e_grid=e_grid, sigma=sigma,
@@ -611,15 +619,18 @@ def cmd_unfold(args: argparse.Namespace) -> int:
     # 够用 —— 破坏对称性的超胞(如 3×1×1)只剩 4/12 个操作, 六重对称恢复不了。
     symmetrize = not getattr(args, "no_symmetrize", False)
     full_ops = primitive_symmetry_ops(prim, _symprec(args))
+    spin_ops = None
     if symmetrize and int(getattr(band, "nspin", 1)) > 1:
-        # ⚠ **磁性体系不能做全点群对称化**: 点群操作会把自旋↑的态映到自旋↓
-        #   (铁磁体沿 z 时 48 个操作里有一半翻转磁矩方向) ⇒ 轨道平均会把两个
-        #   自旋混在一起, 得到的既不是某个自旋的谱函数、也不是真实的总谱
-        #   (实测: 对称化后脊顶场碎裂, 提不出费米面)。
-        #   要对称化只能用"保持磁化方向"的操作子群 —— 尚未实现。
-        print("磁性体系      : **关闭**点群对称化(点群操作会混合两个自旋; "
-              "保持磁化方向的子群对称化尚未实现)", file=sys.stderr)
-        symmetrize = False
+        # 磁性体系: **总谱**用完整点群对称化(总谱对自旋翻转不变 ⇒ 合法);
+        # **自旋分辨**的谱只能用"保持磁化方向"的子群 —— 全点群里有一半操作
+        # 把磁化方向翻转(铁磁体沿 z 时 48 个里 24 个)⇒ 它们把自旋↑的态映到
+        # 自旋↓ ⇒ 平均等于把两个自旋混在一起(实测: 脊顶场碎裂, 提不出费米面)。
+        spin_ops = ops_preserving_cartesian_direction(full_ops, b_prim,
+                                                       (0.0, 0.0, 1.0))
+        print("磁性体系      : 总谱按**完整点群**对称化; 自旋分辨的谱按"
+              "**保持磁化方向**的子群对称化(%d/%d 个操作; ISPIN=2 的磁化方向"
+              "取 z)"
+              % (len(spin_ops.rotations), len(full_ops.rotations)))
     _warn_if_symmetry_undercounted(prim, _symprec(args))
     n_common = int(gm.ops.rotations.shape[0])
 
@@ -673,7 +684,8 @@ def cmd_unfold(args: argparse.Namespace) -> int:
                         symmetrize=gm if symmetrize else None,
                         ops=full_ops if symmetrize else None,
                         provenance=provenance,
-                        spin_expanded=spin_expanded or None)
+                        spin_expanded=spin_expanded or None,
+                        spin_ops=spin_ops)
     print(f"已写出        : {npz_path}")
     # BXSF 只支持 Gamma 网格(见 docs/formats.md §3): MP 网格下跳过它,
     # 但把原因说清楚 —— 其余输出(FS.cube / band.N / npz)对 MP 网格都成立
@@ -1024,12 +1036,26 @@ def cmd_fs(args: argparse.Namespace) -> int:
                         b2d=b2d, blur_cells=args.blur,
                         b3d=np.asarray(b_prim)[:3])
     if args.symmetrize and spin_sel != "total":
-        # ⚠ **自旋分辨的谱函数不能做点群对称化**: 点群操作会把自旋↑的态映到
-        #   自旋↓(铁磁体沿 z 时, 48 个操作里有一半翻转磁矩方向) ⇒ 对称化会
-        #   把两个自旋混在一起, 得到的不是某个自旋的费米面。
-        #   总谱(↑+↓)不受影响 —— 翻转 z 的操作把 ↑ 映到 ↓, 总和不变。
-        print("自旋分辨      : **不做**点群对称化(点群操作会混合两个自旋)")
-        args.symmetrize = False
+        # ⚠ 自旋分辨的谱**不能**用全点群平均: 点群操作会把自旋↑的态映到
+        #   自旋↓(铁磁体沿 z 时 48 个操作里有一半翻转磁矩方向) ⇒ 平均等于把
+        #   两个自旋混在一起。改用**同时保持磁化方向与切片平面**的子群。
+        ops_s = primitive_symmetry_ops(prim, symprec=args.symprec)
+        ops_m = ops_preserving_cartesian_direction(ops_s, b_prim,
+                                                   (0.0, 0.0, 1.0))
+        zc = float(slice_.kz_used) - round(float(slice_.kz_used))
+        keep = []
+        for r in np.asarray(ops_m.rotations):
+            col = r[:, 2]
+            keep.append(abs(float(col[0])) < 1e-8
+                        and abs(float(col[1])) < 1e-8
+                        and (abs(float(col[2]) - 1.0) < 1e-8
+                             or (abs(zc) < 1e-6
+                                 and abs(float(col[2]) + 1.0) < 1e-8)))
+        ops_s = SymmetryOps(np.asarray(ops_m.rotations)[keep],
+                            np.asarray(ops_m.translations)[keep])
+        print("自旋分辨      : 脊顶场只按**保持磁化方向且保持该切片平面**的"
+              "子群对称化(%d/%d 个操作)"
+              % (int(sum(keep)), len(ops_m.rotations)))
     if args.symmetrize:
         # 脊顶场本身也要轨道平均: 嵌套体系(如体相 1T-TaS2)在嵌套向量处
         # 两条带在 E_F 附近交换 → 主峰跳到另一条 → E* 偏离 E_F → 等值线在那里

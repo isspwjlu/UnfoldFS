@@ -112,6 +112,62 @@ def is_hexagonal_2d(b_prim):
     return abs(cosang - 0.5) < 1e-8
 
 
+def _ws_halfspaces(b_prim, rng=2):
+    """第一 BZ(倒格矢的 WS 胞)的半空间集合。
+
+    每个方向上**最短**的倒格矢 g 给出一个面 ``x·g = |g|²/2`` ⇒ 半空间
+    ``g·x − |g|²/2 ≤ 0``。返回 (A, c), 半空间写成 ``A_i·x + c_i ≤ 0``。
+
+    ⚠ 方向键必须**带符号**: g 与 −g 是 WS 胞的**两个对面**, 用 abs() 会把
+      它们并成一个 ⇒ 少一半的面 ⇒ 截面/投影完全错。
+    """
+    b = np.asarray(b_prim, dtype=float)
+    groups = {}
+    for i in range(-rng, rng + 1):
+        for j in range(-rng, rng + 1):
+            for k in range(-rng, rng + 1):
+                if i == 0 and j == 0 and k == 0:
+                    continue
+                g = i * b[0] + j * b[1] + k * b[2]
+                ln = float(np.linalg.norm(g))
+                if ln < 1e-12:
+                    continue
+                key = tuple(np.round(g / ln, 6))
+                if key not in groups or ln < groups[key][0]:
+                    groups[key] = (ln, g)
+    A = np.asarray([g for _, g in groups.values()], dtype=float)
+    c = -0.5 * np.sum(A * A, axis=1)
+    return A, c
+
+
+def bz_projection_polygon(b_prim, u=None, v=None, n=None, rng=2):
+    """第一 BZ 在切片平面上的**投影**(影子)多边形。
+
+    为什么画费米面时要用**投影**而不是**截面**:
+
+    费米面曲线是**在 3D 里折回第一 BZ** 再投影到平面上的。3D 折叠会把
+    点沿第三个倒格矢方向搬走(面外坐标变了)⇒ 投影后的点**不一定落在
+    BZ 与该平面的截面里**(实测 fcc: 37% 的点跑到截面外)。而 BZ 的
+    **投影**是所有 BZ 点的像 ⇒ 一定包住所有折回后的点 ✓ 图才自洽。
+
+    六方晶格: 第一 BZ 是六棱柱 ⇒ 投影 = 那个六边形 ⇒ 与
+    :func:`bz_hexagon` 一致(实测最大差 ~1e-15)。
+    """
+    b = np.asarray(b_prim, dtype=float)
+    if u is None or v is None or n is None:
+        u, v, n, _ = slice_frame(b)
+    A, c = _ws_halfspaces(b, rng)
+    from scipy.spatial import HalfspaceIntersection
+    inter = HalfspaceIntersection(np.column_stack([A, c]), np.zeros(3))
+    V = np.asarray(inter.intersections, dtype=float)
+    P2 = np.column_stack([V @ u, V @ v])
+    from scipy.spatial import ConvexHull
+    hull = ConvexHull(P2)
+    h = P2[hull.vertices]
+    ang = np.arctan2(h[:, 1], h[:, 0])
+    return h[np.argsort(ang)]
+
+
 def bz_slice_polygon(b_prim, u=None, v=None, n=None, rng=2, d=0.0):
     """第一 BZ 与切片平面的**截面**多边形(任意晶系, 角点精确)。
 
@@ -139,33 +195,16 @@ def bz_slice_polygon(b_prim, u=None, v=None, n=None, rng=2, d=0.0):
     n = n / np.linalg.norm(n)
     d = float(d)
 
-    # 同方向的倒格矢只保留**最短**的: WS 胞的面位置由该方向最短的矢量给出
-    groups = {}
-    for i in range(-rng, rng + 1):
-        for j in range(-rng, rng + 1):
-            for k in range(-rng, rng + 1):
-                if i == 0 and j == 0 and k == 0:
-                    continue
-                g = i * b[0] + j * b[1] + k * b[2]
-                ln = float(np.linalg.norm(g))
-                if ln < 1e-12:
-                    continue
-                # ⚠ 方向键必须**带符号**: g 与 −g 是 WS 胞的**两个对面**
-                #   (x·g ≤ |g|²/2 与 x·(−g) ≤ |g|²/2), 用 abs() 会把它们并成
-                #   一个 ⇒ 少一半的面 ⇒ 截面多边形完全错。
-                #   同一方向(g 与 2g)才只需保留**最短**的。
-                key = tuple(np.round(g / ln, 6))
-                if key not in groups or ln < groups[key][0]:
-                    groups[key] = (ln, g)
+    A, c = _ws_halfspaces(b, rng)
     normals, offsets = [], []
-    for _, g in groups.values():
+    for g, cc in zip(A, c):
         gp = g - float(g @ n) * n
         if np.linalg.norm(gp) < 1e-9 * np.linalg.norm(g):
             continue          # 与切片平面平行 ⇒ 对截面无约束(直接丢掉)
         # 投影到平面的 2D 正交基(u, v)上 ⇒ 平面内的二维法向
         normals.append([float(gp @ u), float(gp @ v)])
         # 平面偏心 d ⇒ 常数项变成 |g|²/2 − d(g·n)
-        offsets.append(-0.5 * float(g @ g) + d * float(g @ n))
+        offsets.append(float(cc) + d * float(g @ n))
     if not normals:
         raise ValueError("第一 BZ 的截面是空的: 检查倒格矢")
     from scipy.spatial import HalfspaceIntersection
@@ -813,14 +852,14 @@ def main():
             zc0 = fz0 - np.round(fz0)
             args.kz = float(fz0[int(np.argmin(np.abs(zc0)))])
         z0 = float(args.kz)
-        d = z0 * float(b_prim[2] @ nrm)      # 切片平面沿法向的偏移
-        hexv = bz_slice_polygon(b_prim, u, v, nrm, d=d)
+        # 轮廓用 BZ 的**投影**(不是截面): 曲线是在 3D 里折回 BZ 后投影的
+        # ⇒ 截面装不下它们(实测 fcc 有 37% 的点跑到截面外 ⇒ 图不自洽)
+        hexv = bz_projection_polygon(b_prim, u, v, nrm)
         geom = dict(B2=B2, b3d=b_prim, b_map=b_prim[:2],
                     proj=lambda c: project_to_plane(c, b_prim), keep="auto")
         xlab, ylab = LBL["kx"][args.lang], LBL["ky"][args.lang]
         print("晶系: 非六方 ⇒ 用通用路径(3D 折叠 + 切片平面正交基); "
-              "BZ 截面 %d 边形; 切片 kz = %.4f (面内偏心 d = %.4f)"
-              % (len(hexv), z0, d))
+              "BZ 投影 %d 边形; 切片 kz = %.4f" % (len(hexv), z0))
     hx0, hx1 = hexv[:, 0].min(), hexv[:, 0].max()
     hy0, hy1 = hexv[:, 1].min(), hexv[:, 1].max()
     mx, my = 0.06 * (hx1 - hx0), 0.06 * (hy1 - hy0)

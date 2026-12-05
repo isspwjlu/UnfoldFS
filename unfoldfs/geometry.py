@@ -294,6 +294,39 @@ class SymmetryOps:
         return np.mod(k_prim @ rotation_inverse(r), 1.0)
 
 
+def ops_preserving_cartesian_direction(
+        ops: SymmetryOps, b_prim: np.ndarray,
+        m_hat=(0.0, 0.0, 1.0), tol: float = 1e-6) -> SymmetryOps:
+    """只保留把给定**笛卡尔方向**映到自身的操作(磁化方向保持)。
+
+    磁性体系: 点群操作会把磁化方向 m 映到 ±m ⇒ 全点群轨道平均会把自旋↑
+    与自旋↓ 混在一起(铁磁体沿 z 时 48 个操作里有一半翻转 m)。自旋分辨的
+    谱函数只能在"**保持 m 的子群**"下对称化。
+
+    判据(分数基 → 笛卡尔): 笛卡尔向量 v 的分数坐标 s = v B⁻¹; 操作把 s
+    映到 s R⁻¹ ⇒ v' = s R⁻¹ B。方向保持 ⇔ v' = v。
+
+    ⚠ **m → −m 的操作要排除**(判据取 +1 而不是 ±1): 铁磁态的磁化方向是
+    固定的, 把 m 映成 −m 的操作会把自旋↑的态映到自旋↓ ⇒ 不能用来平均
+    自旋分辨谱。总谱(↑+↓)不受影响 ⇒ 总谱仍用**完整点群**对称化。
+    """
+    b = np.asarray(b_prim, dtype=float)
+    m = np.asarray(m_hat, dtype=float)
+    m = m / np.linalg.norm(m)
+    s = m @ np.linalg.inv(b)          # 笛卡尔方向 → 分数坐标
+    keep_r, keep_t = [], []
+    n_ops = int(np.asarray(ops.rotations).shape[0])
+    for i in range(n_ops):
+        s2 = np.mod(np.asarray(ops.apply(np.atleast_2d(s), i)), 1.0)[0]
+        v2 = s2 @ b
+        if np.linalg.norm(v2 - m) < tol:
+            keep_r.append(np.asarray(ops.rotations)[i])
+            keep_t.append(np.asarray(ops.translations)[i])
+    if not keep_r:
+        raise ValueError("没有保持该方向的操作 —— 检查点群与方向")
+    return SymmetryOps(np.array(keep_r), np.array(keep_t))
+
+
 def rotation_inverse(r: np.ndarray) -> np.ndarray:
     """整数阵 R 的**精确**逆(仍是整数阵)。
 
