@@ -586,6 +586,7 @@ def cmd_unfold(args: argparse.Namespace) -> int:
     # 够用 —— 破坏对称性的超胞(如 3×1×1)只剩 4/12 个操作, 六重对称恢复不了。
     symmetrize = not getattr(args, "no_symmetrize", False)
     full_ops = primitive_symmetry_ops(prim, _symprec(args))
+    _warn_if_symmetry_undercounted(prim, _symprec(args))
     n_common = int(gm.ops.rotations.shape[0])
 
     _print_convention_line(unfolded, tr.det)
@@ -833,6 +834,7 @@ def cmd_band_unfold(args: argparse.Namespace) -> int:
     # 4/12 个公共操作, 用公共子群做平均会漏掉路径上其余的对称相关点。
     symmetrize = not getattr(args, "no_symmetrize", False)
     if symmetrize:
+        _warn_if_symmetry_undercounted(prim, _symprec(args))
         weight = symmetrize_band_weights(
             energy, weight, path.k_prim,
             primitive_symmetry_ops(prim, _symprec(args)))
@@ -936,6 +938,7 @@ def cmd_fs(args: argparse.Namespace) -> int:
     prim = read_poscar(args.prim)
     b_prim = reciprocal(prim.lattice)
     b2d = np.asarray(b_prim)[:2, :2]
+    _warn_if_symmetry_undercounted(prim, _symprec(args))
 
     # --- 协变性诊断: 原始谱 vs 对称化后的谱 ---
     if not args.no_covariance:
@@ -1351,6 +1354,37 @@ def build_parser() -> argparse.ArgumentParser:
 def _symprec(args) -> float:
     """对称性容差(spglib 的 symprec, 单位 Angstrom)。"""
     return float(getattr(args, "symprec", 1e-5))
+
+
+def _warn_if_symmetry_undercounted(prim, symprec: float) -> None:
+    """探测"点群在给定 symprec 下识别不全"并告警(不改变用户的 symprec)。
+
+    真空层 slab 的坐标数值噪声常在 1e-5~1e-4 Å 量级, 默认 ``--symprec 1e-5``
+    会让 spglib 把点群**判小** —— 降级的群自身是自洽的, 所以这里**不报错**、
+    对称化照常进行, 只是恢复的那个群比晶体实际的点群小(实测 1H-NbSe2 单层:
+    1e-5 只认出 4 个操作, 1e-4 认出全部 12 个; 后果是 npz 里的 A 背景呈二重)。
+
+    做法: 用逐级放大的容差再探两次, 一旦识别出**更多**操作就向 stderr 告警,
+    提示用更大的 symprec 重跑。spglib 拿不到"应有操作数", 只能这样从外部
+    对照 —— 这是本告警能依赖的唯一可靠信号。
+    """
+    n_ref = len(primitive_symmetry_ops(prim, symprec).rotations)
+    for probe in (1e-4, 1e-3):
+        if probe <= symprec:
+            continue
+        try:
+            n = len(primitive_symmetry_ops(prim, probe).rotations)
+        except Exception:
+            continue
+        if n > n_ref:
+            print(
+                f"⚠ 对称性告警: symprec={symprec:g} 只识别出 {n_ref} 个点群操作, "
+                f"而 symprec={probe:g} 识别出 {n} 个 —— 真空层 slab 的坐标噪声"
+                f"常使默认容差漏掉操作(实测 1H-NbSe2 单层: 1e-5 -> 4 个, "
+                f"1e-4 -> 12 个), 对称化只恢复了那个更小的群。若非有意为之, "
+                f"请用 --symprec {probe:g} 重跑。",
+                file=sys.stderr)
+            return
 
 
 def _force_utf8_output() -> None:
