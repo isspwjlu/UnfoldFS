@@ -43,7 +43,7 @@ python "$HERE/paper_fig_bands.py" --ef -1.501418 \
   --prim-dat tas2_prim.dat --unfold tas2_full_sc_pw.dat,tas2_full_scsqrt3_pw.dat \
   --titles "$TAS_TITLE" --labels '$\Gamma$:0,M:1.0781,K:1.7005,$\Gamma$:2.9453' \
   --out "$OUT/fig1_bands.pdf" --png "$OUT/fig1_bands.png" \
-  --e-min -4.2 --e-max 1.0 --sigma 0.05 --color-by folded --height 2.6
+  --e-min -4.2 --e-max 1.0 --sigma 0.05 --color-by folded --height 3.9
 
 # --------------------------------------------------------------- 图 1 协变性
 python "$HERE/paper_fig_pw_covariance.py" \
@@ -63,12 +63,12 @@ python "$HERE/paper_fig_fs_field.py" \
 # --------------------------------------------------------------- 图 4 脊顶
 python "$HERE/paper_fig_ridge.py" --npz nbse2/nbse2_fs96_prim_pwref.npz \
   --prim NbSe2_prim.vasp \
-  --out "$OUT/fig5_ridge.pdf" --png "$OUT/fig5_ridge.png"
+  --out "$OUT/fig5_ridge.pdf" --png "$OUT/fig5_ridge.png" --height 3.9
 
 # --------------------------------------------------------------- 图 7 费米速度
 python "$HERE/paper_fig_vf.py" --npz-prim nbse2/nbse2_fs96_prim_pwref.npz \
   --npz-unf nbse2/nbse2_fs96_sc3x1x1_pw.npz \
-  --out "$OUT/fig6_velocity.pdf" --png "$OUT/fig6_velocity.png" --height 2.6
+  --out "$OUT/fig6_velocity.pdf" --png "$OUT/fig6_velocity.png" --height 3.9
 
 # --------------------------------------------------------------- 图 5 CDW 展开谱
 python "$HERE/paper_fig_cdw.py" --ef 5.389338 \
