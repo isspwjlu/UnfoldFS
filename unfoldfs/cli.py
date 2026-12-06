@@ -266,10 +266,12 @@ def _resolve_grid_spec(prim, tr, resolution: Optional[float],
 
 
 def cmd_gen(args: argparse.Namespace) -> int:
+    allow_mismatch = bool(getattr(args, "allow_lattice_mismatch", False))
     """对称约化网格 -> KPOINTS / grid_map.npz / INCAR.suggested。"""
     prim = read_poscar(args.primcell)
     sc = read_poscar(args.supercell)
-    tr = resolve_transform(sc, prim, read_transmat(args.transmat))
+    tr = resolve_transform(sc, prim, read_transmat(args.transmat),
+                          allow_mismatch=allow_mismatch)
     b_prim = reciprocal(prim.lattice)
     b_super = reciprocal(sc.lattice)
 
@@ -531,6 +533,7 @@ def _npz_nspin(npz_path: str) -> int:
 
 
 def cmd_unfold(args: argparse.Namespace) -> int:
+    allow_mismatch = bool(getattr(args, "allow_lattice_mismatch", False))
     """读 VASP 输出 -> 反折叠(平面波路线) -> 对称扩展 -> 写费米面文件。"""
     run_dir = args.dir
     supercell = args.supercell or os.path.join(run_dir, "POSCAR")
@@ -575,7 +578,8 @@ def cmd_unfold(args: argparse.Namespace) -> int:
 
     prim = read_poscar(primcell)
     sc = read_poscar(supercell)
-    tr = resolve_transform(sc, prim, read_transmat(transmat))
+    tr = resolve_transform(sc, prim, read_transmat(transmat),
+                          allow_mismatch=allow_mismatch)
     _check_grid_map_consistency(gm, tr, prim, sc)
     b_prim = reciprocal(prim.lattice)
     b_super = reciprocal(sc.lattice)
@@ -776,7 +780,8 @@ def cmd_band_prepare(args: argparse.Namespace) -> int:
     """阶段 1: KPATH.in -> 超胞 k -> KPOINTS + INCAR.suggested + KLABELS.in。"""
     prim = read_poscar(args.primcell)
     sc = read_poscar(args.supercell)
-    tr = resolve_transform(sc, prim, read_transmat(args.transmat))
+    tr = resolve_transform(sc, prim, read_transmat(args.transmat),
+                          allow_mismatch=allow_mismatch)
     b_prim = reciprocal(prim.lattice)
 
     path = read_kpath(args.kpath)
@@ -873,7 +878,8 @@ def cmd_band_unfold(args: argparse.Namespace) -> int:
 
     prim = read_poscar(primcell)
     sc = read_poscar(supercell)
-    tr = resolve_transform(sc, prim, read_transmat(transmat))
+    tr = resolve_transform(sc, prim, read_transmat(transmat),
+                          allow_mismatch=allow_mismatch)
     b_prim = reciprocal(prim.lattice)
     b_super = reciprocal(sc.lattice)
 
@@ -974,6 +980,7 @@ def cmd_band_unfold(args: argparse.Namespace) -> int:
 
 
 def cmd_band(args: argparse.Namespace) -> int:
+    allow_mismatch = bool(getattr(args, "allow_lattice_mismatch", False))
     """``unfoldfs band``: 阶段 1 准备 VASP 输入, 阶段 2 出展开能带。"""
     if args.kpath and args.dir:
         raise ValueError(
@@ -1363,6 +1370,9 @@ def _add_unfold_args(p: argparse.ArgumentParser) -> None:
                    help="超胞 POSCAR(默认 <dir>/POSCAR)")
     p.add_argument("--primcell", default=None,
                    help="原胞 PRIMCELL.vasp(默认 <dir>/PRIMCELL.vasp)")
+    p.add_argument("--allow-lattice-mismatch", action="store_true",
+                   help="允许 TRANSMAT 与超胞晶格不自洽(按 vaspkit 的口径: "
+                        "只映 k 点, 不校核晶格)。参考胞是**另一个结构**时需要")
     p.add_argument("--transmat", default=None,
                    help="TRANSMAT.in(默认 <dir>/TRANSMAT.in)")
     p.add_argument("--grid-map", default=None,
@@ -1413,6 +1423,9 @@ def _add_band_args(p: argparse.ArgumentParser) -> None:
                    help="超胞 POSCAR 路径(阶段 1 必给)")
     p.add_argument("--primcell", default=None,
                    help="原胞 PRIMCELL.vasp 路径(阶段 1 必给)")
+    p.add_argument("--allow-lattice-mismatch", action="store_true",
+                   help="允许 TRANSMAT 与超胞晶格不自洽(按 vaspkit 的口径: "
+                        "只映 k 点, 不校核晶格)。参考胞是**另一个结构**时需要")
     p.add_argument("--transmat", default=None,
                    help="TRANSMAT.in 路径(阶段 1 必给)")
     p.add_argument("--kpath", default=None,

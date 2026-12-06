@@ -187,12 +187,34 @@ class Transform:
         return np.mod(k_prim @ self.m_eff.T, 1.0)
 
 
-def resolve_transform(sc: Structure, prim: Structure, m: np.ndarray) -> Transform:
-    """探测 TRANSMAT 的行/列约定, 统一到行约定 (A_sc = M_eff @ A_prim)。"""
+def resolve_transform(sc: Structure, prim: Structure, m: np.ndarray,
+                     *, allow_mismatch: bool = False) -> Transform:
+    """探测 TRANSMAT 的行/列约定, 统一到行约定 (A_sc = M_eff @ A_prim)。
+
+    ``allow_mismatch=True``: 晶格与变换**不自洽**时也接受(只警告)。
+    vaspkit 的 -unfold 就是这个口径 —— 它只拿 TRANSMAT 映 k 点, 不校核晶格。
+    有些算例里参考胞是**另一个结构**(例如正交超胞弛豫过、而参考胞是理想
+    四方的原胞), 两者相差百分之几 ⇒ 严格校核会直接拒绝, 而用户手上的
+    vaspkit 结果就是这样算出来的 ⇒ 要能复现它就得允许这种偏差。
+    """
+    best = None
     for cand in (m, m.T):
+        err = float(np.abs(cand @ prim.lattice - sc.lattice).max())
+        scale = float(np.abs(sc.lattice).max())
+        if best is None or err < best[0]:
+            best = (err, cand)
         if np.allclose(cand @ prim.lattice, sc.lattice, atol=1e-4):
             m_eff = np.array(cand, dtype=int)
             return Transform(m_eff, np.linalg.inv(m_eff.astype(float)))
+    err, cand = best
+    if allow_mismatch:
+        m_eff = np.array(cand, dtype=int)
+        import warnings
+        warnings.warn(
+            "TRANSMAT 与超胞晶格不自洽(最大偏差 %.4f Å, 相对 %.1f%%)—— "
+            "按 vaspkit 的口径继续(只映 k 点, 不校核晶格)"
+            % (err, 100 * err / max(scale, 1e-9)), stacklevel=2)
+        return Transform(m_eff, np.linalg.inv(m_eff.astype(float)))
     raise ValueError(
         "TRANSMAT/POSCAR/PRIMCELL 不自洽: "
         f"M={m.tolist()} 与超胞晶格 {sc.lattice.tolist()} 不匹配"
