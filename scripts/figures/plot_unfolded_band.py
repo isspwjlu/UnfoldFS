@@ -45,7 +45,7 @@ def read_vaspkit_dat(path):
 
 
 def read_grd(path):
-    """读 vaspkit 风格的 .grd(每行: k  E1 E2 ...; 权重在 WEIGHT.grd)。"""
+    """读 vaspkit 风格的 .grd —— **每行一条带, 每列一个 k 点** ⇒ (n_bands, n_k)。"""
     rows = []
     with open(path, encoding="utf-8", errors="ignore") as fh:
         for line in fh:
@@ -60,13 +60,22 @@ def read_grd(path):
 
 
 def heatmap_from_grd(energy_path, weight_path, e_f, sigma=0.1, e_min=-0.5,
-                     e_max=1.5, n_e=400):
-    """由展开的 ENERGY.grd / WEIGHT.grd 重建沿路径的 A(k,E) 谱函数。"""
-    en = read_grd(energy_path)      # (n_k, n_band)
-    wt = read_grd(weight_path)      # (n_k, n_band)
-    k = en[:, 0]
+                     e_max=1.5, n_e=400, momentum_path=None):
+    """由展开的 ENERGY.grd / WEIGHT.grd 重建沿路径的 A(k,E) 谱函数。
+
+    .grd 是**每行一条带、每列一个 k 点** ⇒ 转置成 (n_k, n_band) 才好用。
+    """
+    en = read_grd(energy_path)      # (n_bands, n_k)
+    wt = read_grd(weight_path)      # (n_bands, n_k)
+    en = en.T                       # (n_k, n_bands)
+    wt = wt.T
+    n_k = en.shape[0]
+    if momentum_path and os.path.exists(momentum_path):
+        k = read_grd(momentum_path)[0]
+    else:
+        k = np.arange(n_k, dtype=float)
     e_grid = np.linspace(e_min, e_max, n_e)
-    field = np.zeros((len(k), n_e))
+    field = np.zeros((n_k, n_e))
     for ib in range(en.shape[1]):
         e_b = en[:, ib]
         w_b = wt[:, ib]
@@ -79,11 +88,11 @@ def heatmap_from_grd(energy_path, weight_path, e_f, sigma=0.1, e_min=-0.5,
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--dat", required=True, help="逗号分隔的 .dat")
+    ap.add_argument("--dat", default="", help="逗号分隔的 .dat")
     ap.add_argument("--titles", default="")
     ap.add_argument("--labels", default="", help="名:距离,逗号分隔")
     ap.add_argument("--ef", type=float, required=True, help="费米能 (eV)")
-    ap.add_argument("--out", required=True)
+    ap.add_argument("--out", default="")
     ap.add_argument("--png", default="")
     ap.add_argument("--e-min", type=float, default=None)
     ap.add_argument("--e-max", type=float, default=None)
@@ -95,6 +104,10 @@ def main():
     ap.add_argument("--heatmap", default="",
                     help="由 .grd 目录重建 A(k,E) 热图(逗号分隔目录)")
     ap.add_argument("--sigma", type=float, default=0.1)
+    ap.add_argument("--energies-relative", action="store_true",
+                    help=".grd 里的能量已相对 E_F(vaspkit 的格式)")
+    ap.add_argument("--weight-suffix", default="UP",
+                    help="自旋分辨的权重文件名后缀(WEIGHT_UP.grd)")
     ap.add_argument("--lang", choices=["zh", "en"], default="zh")
     args = ap.parse_args()
 
@@ -102,14 +115,20 @@ def main():
         import matplotlib.cm as cm
         for spec in args.heatmap.split(","):
             stem = spec.strip()
+            wname = "WEIGHT.grd"
+            if not os.path.exists(os.path.join(stem, wname)):
+                wname = "WEIGHT_%s.grd" % args.weight_suffix
             k, e_grid, field = heatmap_from_grd(
                 os.path.join(stem, "ENERGY.grd"),
-                os.path.join(stem, "WEIGHT.grd"), args.ef,
-                sigma=args.sigma, e_min=args.e_min or -0.5,
-                e_max=args.e_max or 1.5)
+                os.path.join(stem, wname), args.ef,
+                sigma=args.sigma, e_min=args.e_min if args.e_min is not None else -0.5,
+                e_max=args.e_max if args.e_max is not None else 1.5,
+                momentum_path=os.path.join(stem, "MOMENTUM.grd"))
             fig, ax = plt.subplots(figsize=(7.2, 4.2))
             vmax = float(np.nanmax(field))
-            im = ax.pcolormesh(k, e_grid - args.ef, field.T, cmap="turbo",
+            # vaspkit 的 .grd 里的能量**已经**相对 E_F; 我方 .grd 是绝对能量
+            shift = 0.0 if args.energies_relative else args.ef
+            im = ax.pcolormesh(k, e_grid - shift, field.T, cmap="turbo",
                                vmin=0.0, vmax=vmax, shading="auto")
             ax.axhline(0.0, color="white", lw=1.0, ls="--")
             for item in (args.labels or "").split(","):
