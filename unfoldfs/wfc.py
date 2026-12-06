@@ -51,7 +51,8 @@ from typing import Iterator, Optional, Tuple
 import numpy as np
 
 __all__ = ["WavecarHeader", "WavecarKpoint", "read_wavecar_header",
-           "iter_wavecar_kpoints", "gvectors_for_k", "minimum_fft_grid"]
+           "iter_wavecar_kpoints", "wavecar_k_list", "gvectors_for_k",
+           "minimum_fft_grid"]
 
 _AUTOA = 0.529177249          # bohr -> Angstrom
 _RYTOEV = 13.605826           # Ry -> eV
@@ -212,6 +213,24 @@ def gvectors_for_k(hdr: WavecarHeader, k_frac: np.ndarray, nplw: int,
     raise ValueError(
         "重建的 G 矢量数与 WAVECAR 记录的 nplw %d 不一致: 晶胞单位按 Å 与 bohr "
         "两种都试过 —— 检查 ENCUT 与晶格是否与计算时相同" % nplw)
+
+
+def wavecar_k_list(path: str, hdr: WavecarHeader) -> np.ndarray:
+    """读出 WAVECAR 里每个 k 的**分数坐标**(只读头记录, 不读系数)。
+
+    WAVECAR 是 direct access: 每个 (自旋, k) 的头记录里前 4 个数是
+    ``(nplw, kx, ky, kz)``。只取 k 无需读系数, 对 85 GB 的 band 计算也只需
+    每个 k 一次 32 字节短读 —— 供展开侧先把两侧 k 列表做**一一**配对。
+
+    返回 (nkpts, 3), 顺序与文件里的计算顺序一致。
+    """
+    out = np.empty((hdr.nkpts, 3), dtype=float)
+    with open(path, "rb") as fh:
+        for ikpt in range(1, hdr.nkpts + 1):
+            fh.seek(_rec_offset(hdr, 1, ikpt, 0) * hdr.recl)
+            dump = np.frombuffer(fh.read(32), dtype=np.float64, count=4)
+            out[ikpt - 1] = dump[1:4]
+    return out
 
 
 def iter_wavecar_kpoints(path: str, hdr: WavecarHeader

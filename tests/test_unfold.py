@@ -175,7 +175,71 @@ def test_match_k_matches_across_the_periodic_boundary():
     assert idx.tolist() == [0]
 
 
+def test_match_k_pairs_duplicate_points_one_to_one():
+    """target 与 source 都含重复点时**按出现顺序一一配对**(不能塌缩)。
+
+    回归: vaspkit 的 KPOINTS 在 Γ-X-M-Γ-Y 里把公共端点写出了多次(实测
+    La3Ni2O7: Γ 出现 6 次), EIGENVAL/WAVECAR 也是 211 个含重复的 k。
+    逐点 argmin 会让所有 Γ 都落到第一个 Γ 上, 其余 5 个槽永远匹配不上。
+    """
+    source = np.array([[0.0, 0.0, 0.0], [0.5, 0.0, 0.0], [0.0, 0.0, 0.0]])
+    target = source.copy()
+    assert _match_k(target, source).tolist() == [0, 1, 2]
+    # 目标里重复点的顺序打乱后, 两个 Γ 仍各自配到不同的源槽
+    target2 = np.array([[0.5, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]])
+    idx = _match_k(target2, source)
+    assert idx[0] == 1 and sorted(idx[1:].tolist()) == [0, 2]
+
+
+def test_match_k_raises_when_duplicate_targets_exceed_duplicate_sources():
+    """目标里的重复点比源里的多 → 剩下的那个无处可去, 仍报"塌缩"。
+
+    单射保护不能被一一分配削弱: 一个源点不能被两个不同的目标复用。
+    """
+    source = np.array([[0.0, 0.0, 0.0], [0.5, 0.0, 0.0]])
+    target = np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.5, 0.0, 0.0]])
+    with pytest.raises(ValueError, match="塌缩"):
+        _match_k(target, source)
+
+
 # ---------------------------------------------------- 平面波展开(端到端)
+
+def test_unfold_with_duplicated_path_endpoints_pairs_each_copy(tmp_path):
+    """路径的公共端点(Γ 出现两次)必须各自配对到 EIGENVAL/WAVECAR 的重复 k。
+
+    回归: k 匹配改为一一分配之前, 两个 Γ 副本都会塌缩到第一个 Γ 槽,
+    第二个槽永远 matched=False ⇒ 展开直接报错(La3Ni2O7 的 8 个 k 就是这样)。
+    """
+    from dataclasses import replace
+    fx = _fixture()
+    base = fx["band"]
+    kd = np.vstack([base.kpoints[0], base.kpoints[1], base.kpoints[0]])
+
+    def _repeat(arr):
+        return (None if arr is None
+                else np.vstack([arr[0], arr[1], arr[0]]))
+
+    band = replace(base, kpoints=kd,
+                   energies=np.vstack([base.energies[0], base.energies[1],
+                                       base.energies[0]]),
+                   occupations=np.vstack([base.occupations[0],
+                                          base.occupations[1],
+                                          base.occupations[0]]),
+                   band_spin=_repeat(getattr(base, "band_spin", None)),
+                   band_index_in_spin=_repeat(
+                       getattr(base, "band_index_in_spin", None)))
+    wavecar = str(tmp_path / "WAVECAR")
+    synthetic_wavecar_for_supercell(
+        wavecar, fx["sc"].lattice, _ENCUT, kd, fx["m_eff"],
+        np.arange(band.energies.shape[1]) % 9, np.random.default_rng(7))
+    res = unfold_supercell_plane_waves(
+        band, wavecar, fx["tr"], fx["m_eff"], fx["a_prim"], fx["prim_cart"],
+        fx["b_prim"], fx["b_super"], kd)
+    assert res.k_cand.shape[0] == 3
+    # 两个 Γ 副本的展开谱逐点相同
+    assert np.allclose(res.weights[0], res.weights[2])
+    assert np.allclose(res.energies[0], res.energies[2])
+
 
 def test_unfold_supercell_plane_waves_shapes_and_candidate_consistency(tmp_path):
     fx = _fixture()

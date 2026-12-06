@@ -34,7 +34,7 @@ import numpy as np
 from .geometry import Transform, periodic_distance
 from .pwunfold import plane_wave_weights
 from .vaspio import BandData
-from .wfc import iter_wavecar_kpoints, read_wavecar_header
+from .wfc import iter_wavecar_kpoints, read_wavecar_header, wavecar_k_list
 
 __all__ = [
     "UnfoldedResult", "DominanceReport", "candidate_g_for_k",
@@ -173,33 +173,50 @@ def _check_transform(tr: Transform, m_eff: np.ndarray) -> None:
 
 def _match_k(target: np.ndarray, source: np.ndarray,
              tol: float = _K_TOL) -> np.ndarray:
-    """把 target 的每个 k 匹配到 source 中周期距离最近的 k(下标)。
+    """把 target 的每个 k 匹配到 source 中周期距离最近的 k(下标), **一一分配**。
 
     匹配必须**单射**: 两个不同的目标 k 不能落到同一个源 k 上 ——
     否则会静默复用同一组系数, 展开结果悄悄错掉。源 k 点集合缺一个点时,
     这里报"塌缩"而不是笼统的"找不到"。
+
+    ⚠ 按距离升序做**贪心一一分配**, 而不是对每个目标各取一次 argmin:
+    路径的公共端点(如 vaspkit 的 Γ 在 Γ-X-M-Γ-Y 里出现 6 次)在 target 与
+    source 里都是重复点 —— 各取 argmin 会让所有重复点全部塌缩到第一个同值
+    源点, 其余同值源点永远匹配不上(实测 La3Ni2O7: 8 个 k 报"没有匹配到")。
+    一一分配让重复组按出现顺序依次配对, 同时保留单射保护。
     """
     t = np.mod(np.atleast_2d(np.asarray(target, dtype=float)), 1.0)
     s = np.mod(np.atleast_2d(np.asarray(source, dtype=float)), 1.0)
     dist = periodic_distance(t, s)                # (n_target, n_source)
-    idx = dist.argmin(axis=1)
-    best = dist[np.arange(t.shape[0]), idx]
-    bad = np.nonzero(best > tol)[0]
-    if bad.size:
-        i = int(bad[0])
-        # 塌缩检测: 是否有**另一个**目标 k 也匹配到了同一个源 k?
-        others = np.nonzero((idx == idx[i]) & (np.arange(t.shape[0]) != i))[0]
-        if others.size:
-            j = int(others[0])
-            raise ValueError(
-                f"两个不同的目标 k ({t[j].tolist()} 与 {t[i].tolist()}) 匹配到了"
-                f"同一个源 k(下标 {int(idx[i])}) —— 匹配发生塌缩, 会静默复用同一"
-                "组系数; 检查 EIGENVAL/WAVECAR 的 k 点集合是否有重复或缺失")
+    n_t, n_s = dist.shape
+    idx = np.full(n_t, -1, dtype=int)
+    used = np.zeros(n_s, dtype=bool)
+    for f in np.argsort(dist, axis=None, kind="stable"):
+        i, j = divmod(int(f), n_s)
+        if idx[i] >= 0 or used[j]:
+            continue
+        if dist[i, j] > tol:
+            break                                 # 剩下的只会更远
+        idx[i] = j
+        used[j] = True
+    bad = np.nonzero(idx < 0)[0]
+    if not bad.size:
+        return idx
+    i = int(bad[0])
+    # 区分两种失败: 最近的那个源点被别的目标占走了(塌缩) vs 根本没有源点
+    jmin = int(dist[i].argmin())
+    holders = np.nonzero(idx == jmin)[0]
+    holders = holders[holders != i]
+    if holders.size:
+        j2 = int(holders[0])
         raise ValueError(
-            f"k 点 {np.asarray(target, dtype=float)[i].tolist()} 在 "
-            "EIGENVAL/WAVECAR 里找不到(周期距离 "
-            f"{best[i]:.2e} > {tol:.0e}) —— k 点集合与计算结果不一致")
-    return idx
+            f"两个不同的目标 k ({t[j2].tolist()} 与 {t[i].tolist()}) 匹配到了"
+            f"同一个源 k(下标 {jmin}) —— 匹配发生塌缩, 会静默复用同一"
+            "组系数; 检查 EIGENVAL/WAVECAR 的 k 点集合是否有重复或缺失")
+    raise ValueError(
+        f"k 点 {np.asarray(target, dtype=float)[i].tolist()} 在 "
+        "EIGENVAL/WAVECAR 里找不到(周期距离 "
+        f"{float(dist[i].min()):.2e} > {tol:.0e}) —— k 点集合与计算结果不一致")
 
 
 def _band_slot_table(band, band_idx, n_k: int, nspin: int,
@@ -493,26 +510,19 @@ def unfold_supercell_plane_waves(band: BandData, wavecar_path: str, tr: Transfor
     completeness = np.zeros((n_k, n_band_use))
     matched = np.zeros(n_k, dtype=bool)
     n_matched = 0
+    # WAVECAR 头里的 k 是**分数** k(超胞晶体坐标, 与 EIGENVAL 同一约定)。
+    # 先只读所有 k 的头记录, 与 k 列表做**一一**分配 —— 路径的公共端点
+    # (如 vaspkit 的 Γ 出现 6 次)在两边都是重复点: 逐个 argmin 会让它们全部
+    # 塌缩到第一个同值点, 其余重复槽永远没有 matched。一一分配按出现顺序
+    # 配对, 同时保留单射保护(源多于目标时多出的源不会被用到)。
+    wc_to_j = _match_k(wavecar_k_list(wavecar_path, header), k_list,
+                       tol=k_tol)
     for kp in iter_wavecar_kpoints(wavecar_path, header):
         if kp.index >= n_k:
             break
-        # WAVECAR 头里的 k 是**分数** k(超胞晶体坐标, 与 EIGENVAL 同一约定),
-        # 直接与 k_list 逐点比对(不依赖两个文件的 k 顺序一致)
-        k_wc = np.mod(np.asarray(kp.k_frac, dtype=float), 1.0)
-        dd_k = np.abs(k_list - k_wc[None, :])
-        dd_k = np.minimum(dd_k, 1.0 - dd_k)
-        d = np.linalg.norm(dd_k, axis=1)
-        j = int(np.argmin(d))
-        if d[j] > k_tol:
-            raise ValueError(
-                "WAVECAR 的第 %d 个 k 点在 EIGENVAL 的 k 列表里找不到"
-                "(最近距离 %.2e > %.0e)" % (kp.index, d[j], k_tol))
-        if matched[j] and nspin_wc == 1:
-            raise ValueError(
-                "两个 WAVECAR k 点匹配到了同一个 k 列表位置(下标 %d) —— "
-                "匹配发生塌缩, 会静默覆盖系数; 检查 WAVECAR/EIGENVAL 的 "
-                "k 集合" % j)
+        j = int(wc_to_j[kp.index])
         matched[j] = True
+        k_wc = np.mod(np.asarray(kp.k_frac, dtype=float), 1.0)
         # 候选: 每个超胞 k 有 det(M) 个候选原胞 k'
         g_cand, _k_frac, _d_g = _candidate_k(k_wc, m_eff, m_inv_T, b_prim, b_super)
         # 等价类判定: 平面波 n 属于候选 j <=> (K+n)·M^{-T} ≡ k'_j·M^{-T} (mod 1)
