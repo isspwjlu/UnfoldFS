@@ -22,6 +22,7 @@ KPOINTS 的首行: VASP 按首行的**第一个字符**选择解析分支 ——
 from __future__ import annotations
 
 import argparse
+from dataclasses import replace
 import os
 import shutil
 import sys
@@ -790,6 +791,22 @@ def cmd_band_prepare(args: argparse.Namespace) -> int:
     labels = path_labels(path, dist)
     # K = k'·Mᵀ (mod 1): 路径点用的是**原胞**分数坐标, VASP 算的是**超胞** k
     k_super = path_to_super_k(path.k_prim, tr.m_eff)
+    # ⚠ 参考胞与超胞**不自洽**时(vaspkit 口径), 由 KPATH.in 反推的超胞 k 与
+    #   **实际计算的** k 差百分之几 ⇒ 点数也对不上 ⇒ 匹配必失败。
+    #   ⇒ 改用 EIGENVAL 里的实际 k 列表当路径点: 它们本来就在路径上, 顺序
+    #   就是计算顺序, k 轴距离由 path_distances 沿这条有序序列累加给出 ✓
+    #   (与 vaspkit 的 K-Path 列同义)。**不去重** —— WAVECAR 里每个 k 都有
+    #   一组系数, 去重会让点数与 WAVECAR 对不上。
+    use_actual_k = False
+    if allow_mismatch and len(band_data.kpoints) != len(
+            np.unique(np.round(k_super, 8), axis=0)):
+        k_prim_used = np.mod(np.asarray(band_data.kpoints, dtype=float)
+                             @ np.linalg.inv(tr.m_eff.astype(float)).T, 1.0)
+        path = replace(path, k_prim=k_prim_used)
+        k_super = path_to_super_k(path.k_prim, tr.m_eff)
+        use_actual_k = True
+        print("路径点        : 改用**实际计算的 k 列表**(%d 个; 参考胞与超胞"
+              "不自洽, 由 KPATH.in 反推的 k 对不上)" % path.n_k, file=sys.stderr)
     # ★ 写进 KPOINTS 的 k 点必须**去重**(修复轮 7 / B1): 路径的相邻段共享
     # 端点, 且不同的原胞 k 可能折到同一个超胞 k ⇒ VASP 6.6.0 读到含重复 k 点
     # 的显式列表会崩(服务器实测: 每次都在第一个 k 点算完后死掉)。表头计数
@@ -904,18 +921,43 @@ def cmd_band_unfold(args: argparse.Namespace) -> int:
     if os.path.exists(klabels_in):
         _check_klabels_consistent(klabels_in, labels)
     k_super = path_to_super_k(path.k_prim, tr.m_eff)
+    # ⚠ 参考胞与超胞**不自洽**时(vaspkit 口径), 由 KPATH.in 反推的超胞 k 与
+    #   **实际计算的** k 差百分之几 ⇒ 点数也对不上 ⇒ 匹配必失败。
+    #   ⇒ 改用 EIGENVAL 里的实际 k 列表当路径点: 它们本来就在路径上, 顺序
+    #   就是计算顺序, k 轴距离由 path_distances 沿这条有序序列累加给出 ✓
+    #   (与 vaspkit 的 K-Path 列同义)。**不去重** —— WAVECAR 里每个 k 都有
+    #   一组系数, 去重会让点数与 WAVECAR 对不上。
+    use_actual_k = False
+    if allow_mismatch and len(band_data.kpoints) != len(
+            np.unique(np.round(k_super, 8), axis=0)):
+        k_prim_used = np.mod(np.asarray(band_data.kpoints, dtype=float)
+                             @ np.linalg.inv(tr.m_eff.astype(float)).T, 1.0)
+        path = replace(path, k_prim=k_prim_used)
+        k_super = path_to_super_k(path.k_prim, tr.m_eff)
+        use_actual_k = True
+        print("路径点        : 改用**实际计算的 k 列表**(%d 个; 参考胞与超胞"
+              "不自洽, 由 KPATH.in 反推的 k 对不上)" % path.n_k, file=sys.stderr)
     # ★ 计算的 k 点与**路径点**不是一回事(修复轮 7 / B1): 路径的相邻段共享
     # 端点, 且不同的原胞 k 可能折到同一个超胞 k ⇒ VASP 算的是**去重后**的
     # k 列表(与阶段 1 写进 KPOINTS 的完全一致), 路径点则保持原样(KLABELS /
     # unfolded_band.dat 仍是原始路径点数)。index_map 把路径点映射回已计算的 k。
-    k_unique, index_map = dedup_k_points(k_super)
+    if use_actual_k:
+        k_unique, index_map = k_super, np.arange(k_super.shape[0])
+    else:
+        k_unique, index_map = dedup_k_points(k_super)
 
     # 平面波路线: 严格谱权重, 无相位约定, 无代表原子平均
+    # ⚠ 参考胞与超胞**不自洽**时(vaspkit 口径), 由路径反推的超胞 k 与实际
+    #   计算的 k 会差百分之几 ⇒ 放宽匹配容差(否则报"找不到 k 点")。
+    k_tol = 5e-2 if allow_mismatch else 1e-5
     unfolded = unfold_supercell_plane_waves(
         band_data, wavecar, tr, tr.m_eff, prim.lattice,
         prim.positions @ prim.lattice, b_prim, b_super, k_unique,
         strict_dominance=args.strict_dominance,
-        min_dominance=_min_dominance(args))
+        min_dominance=_min_dominance(args), k_tol=k_tol)
+    if allow_mismatch:
+        print("晶格不自构    : 参考胞与超胞晶格不一致 ⇒ k 点匹配容差放宽到 "
+              "%.0e(vaspkit 口径: 只映 k 点, 不校核晶格)" % k_tol, file=sys.stderr)
     unfold_mode = getattr(args, "unfold_mode", "assign")
     energy, weight = assemble_band(unfolded, path.k_prim, index_map=index_map,
                                    mode=unfold_mode)
@@ -1346,6 +1388,8 @@ def _add_gen_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--supercell", required=True, help="超胞 POSCAR 路径")
     p.add_argument("--primcell", required=True, help="原胞 PRIMCELL.vasp 路径")
     p.add_argument("--transmat", required=True, help="TRANSMAT.in 路径")
+    p.add_argument("--allow-lattice-mismatch", action="store_true",
+                   help="允许 TRANSMAT 与超胞晶格不自洽(vaspkit 口径: 只映 k 点, 不校核晶格)")
     p.add_argument("--resolution", type=float, default=None,
                    help="k 网格分辨率, 单位 2π/Å, 按 |b_i| 定义 "
                         f"(不给则用 {_DEFAULT_RESOLUTION}; 与 --grid 互斥)")

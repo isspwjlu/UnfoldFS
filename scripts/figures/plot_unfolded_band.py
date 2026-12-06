@@ -44,6 +44,38 @@ def read_vaspkit_dat(path):
     return bands
 
 
+def read_grd(path):
+    """读 vaspkit 风格的 .grd(每行: k  E1 E2 ...; 权重在 WEIGHT.grd)。"""
+    rows = []
+    with open(path, encoding="utf-8", errors="ignore") as fh:
+        for line in fh:
+            parts = line.split()
+            if len(parts) < 2:
+                continue
+            try:
+                rows.append([float(x) for x in parts])
+            except ValueError:
+                continue
+    return np.asarray(rows, dtype=float)
+
+
+def heatmap_from_grd(energy_path, weight_path, e_f, sigma=0.1, e_min=-0.5,
+                     e_max=1.5, n_e=400):
+    """由展开的 ENERGY.grd / WEIGHT.grd 重建沿路径的 A(k,E) 谱函数。"""
+    en = read_grd(energy_path)      # (n_k, n_band)
+    wt = read_grd(weight_path)      # (n_k, n_band)
+    k = en[:, 0]
+    e_grid = np.linspace(e_min, e_max, n_e)
+    field = np.zeros((len(k), n_e))
+    for ib in range(en.shape[1]):
+        e_b = en[:, ib]
+        w_b = wt[:, ib]
+        field += (w_b[:, None]
+                  * np.exp(-(e_grid[None, :] - e_b[:, None]) ** 2
+                           / (2.0 * sigma * sigma)))
+    return k, e_grid, field
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -60,8 +92,41 @@ def main():
     ap.add_argument("--min-points", type=int, default=3,
                     help="一条带在窗口内至少要有这么多个点才画")
     ap.add_argument("--colormap", default="turbo")
+    ap.add_argument("--heatmap", default="",
+                    help="由 .grd 目录重建 A(k,E) 热图(逗号分隔目录)")
+    ap.add_argument("--sigma", type=float, default=0.1)
     ap.add_argument("--lang", choices=["zh", "en"], default="zh")
     args = ap.parse_args()
+
+    if args.heatmap:
+        import matplotlib.cm as cm
+        for spec in args.heatmap.split(","):
+            stem = spec.strip()
+            k, e_grid, field = heatmap_from_grd(
+                os.path.join(stem, "ENERGY.grd"),
+                os.path.join(stem, "WEIGHT.grd"), args.ef,
+                sigma=args.sigma, e_min=args.e_min or -0.5,
+                e_max=args.e_max or 1.5)
+            fig, ax = plt.subplots(figsize=(7.2, 4.2))
+            vmax = float(np.nanmax(field))
+            im = ax.pcolormesh(k, e_grid - args.ef, field.T, cmap="turbo",
+                               vmin=0.0, vmax=vmax, shading="auto")
+            ax.axhline(0.0, color="white", lw=1.0, ls="--")
+            for item in (args.labels or "").split(","):
+                if not item.strip():
+                    continue
+                name, _, dist = item.partition(":")
+                ax.axvline(float(dist), color="white", lw=0.8, alpha=0.7)
+                ax.text(float(dist), 0.98, f" {name}", fontsize=9, va="top",
+                        ha="left", color="white",
+                        transform=ax.get_xaxis_transform())
+            ax.set_xlabel("k path (1/Å)")
+            ax.set_ylabel("Energy (eV)")
+            out = stem + "_heatmap.png"
+            fig.tight_layout()
+            fig.savefig(out, dpi=200)
+            print("wrote", out)
+        return
 
     files = [f.strip() for f in args.dat.split(",") if f.strip()]
     titles = ([t.strip() for t in args.titles.split(",")] if args.titles

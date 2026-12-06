@@ -412,7 +412,8 @@ def unfold_supercell_plane_waves(band: BandData, wavecar_path: str, tr: Transfor
                                   prim_cart: np.ndarray, b_prim: np.ndarray,
                                   b_super: np.ndarray, k_super_list: np.ndarray,
                                   strict_dominance: bool = False,
-                                  min_dominance: float = MIN_DOMINANCE
+                                  min_dominance: float = MIN_DOMINANCE,
+                                  k_tol: float = _K_TOL
                                   ) -> UnfoldedResult:
     """平面波路线: 严格谱权重 w(k') = Σ_g |C(g + k' - K)|²。
 
@@ -443,7 +444,7 @@ def unfold_supercell_plane_waves(band: BandData, wavecar_path: str, tr: Transfor
     # EIGENVAL 的行序**不假定**与 grid_map.k_super 相同: k 点的物理身份由
     # 周期距离匹配给出。WAVECAR 的 k 也按同一份 k_list 匹配 ⇒ 两者的系数
     # 与能量在同一个 k 上对齐。
-    band_idx = _match_k(k_list, band.kpoints)
+    band_idx = _match_k(k_list, band.kpoints, tol=k_tol)
     header = read_wavecar_header(wavecar_path, nkpts=n_k)
     nspin_eig = int(getattr(band, "nspin", 1))
     nspin_wc = max(1, int(header.nspin))
@@ -499,10 +500,10 @@ def unfold_supercell_plane_waves(band: BandData, wavecar_path: str, tr: Transfor
         dd_k = np.minimum(dd_k, 1.0 - dd_k)
         d = np.linalg.norm(dd_k, axis=1)
         j = int(np.argmin(d))
-        if d[j] > 1e-4:
+        if d[j] > k_tol:
             raise ValueError(
                 "WAVECAR 的第 %d 个 k 点在 EIGENVAL 的 k 列表里找不到"
-                "(最近距离 %.2e)" % (kp.index, d[j]))
+                "(最近距离 %.2e > %.0e)" % (kp.index, d[j], k_tol))
         if matched[j] and nspin_wc == 1:
             raise ValueError(
                 "两个 WAVECAR k 点匹配到了同一个 k 列表位置(下标 %d) —— "
