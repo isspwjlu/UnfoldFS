@@ -55,6 +55,10 @@ def main():
     ap.add_argument("--png", default="")
     ap.add_argument("--e-min", type=float, default=None)
     ap.add_argument("--e-max", type=float, default=None)
+    ap.add_argument("--e-window", type=float, default=None,
+                    help="只画 E_F 附近 ±W eV 的带(默认整条带都画)")
+    ap.add_argument("--min-points", type=int, default=3,
+                    help="一条带在窗口内至少要有这么多个点才画")
     ap.add_argument("--colormap", default="turbo")
     ap.add_argument("--lang", choices=["zh", "en"], default="zh")
     args = ap.parse_args()
@@ -68,6 +72,15 @@ def main():
     for i, f in enumerate(files):
         ax = axes[i]
         bands = read_vaspkit_dat(f)
+        if args.e_window is not None:
+            # 只保留 E_F 附近 ±W 的带(整条带都落在窗口里才算)
+            lo, hi = args.ef - args.e_window, args.ef + args.e_window
+            keep = []
+            for b in bands:
+                m = (b[:, 1] >= lo) & (b[:, 1] <= hi)
+                if m.sum() >= args.min_points:
+                    keep.append(b)
+            bands = keep
         allw = np.concatenate([b[:, 2] for b in bands]) if bands else np.array([1.0])
         vmin, vmax = float(allw.min()), float(allw.max())
         for b in bands:
