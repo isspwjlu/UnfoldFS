@@ -777,6 +777,7 @@ def _check_klabels_consistent(path: str, labels: Sequence[tuple]) -> None:
 
 
 def cmd_band_prepare(args: argparse.Namespace) -> int:
+    allow_mismatch = bool(getattr(args, "allow_lattice_mismatch", False))
     """阶段 1: KPATH.in -> 超胞 k -> KPOINTS + INCAR.suggested + KLABELS.in。"""
     prim = read_poscar(args.primcell)
     sc = read_poscar(args.supercell)
@@ -846,6 +847,7 @@ def cmd_band_prepare(args: argparse.Namespace) -> int:
 
 
 def cmd_band_unfold(args: argparse.Namespace) -> int:
+    allow_mismatch = bool(getattr(args, "allow_lattice_mismatch", False))
     """阶段 2: VASP 输出 -> 展开能带 -> 写 vaspkit 的四个文件(+ PNG)。"""
     run_dir = args.dir
     supercell = args.supercell or os.path.join(run_dir, "POSCAR")
