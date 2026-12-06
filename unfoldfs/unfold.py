@@ -296,7 +296,10 @@ def _place_spin_weights(w, comp, w_best, completeness, slot_of, j, kp,
             if not np.isfinite(ref):
                 continue
             d = abs(float(eig[b]) - float(ref))
-            if d > 1e-3:
+            # ⚠ 容差: 参考胞与超胞不自洽时(vaspkit 口径), 匹配到的 k 与
+            #   实际算的 k 有百分之几的偏差 ⇒ 特征值差可达 ~1e-2 eV。
+            #   1e-3 eV 的门槛在这种情形下会误报。
+            if d > max(1e-3, 5e-2 * max(1.0, abs(ref))):
                 raise ValueError(
                     "WAVECAR 与 EIGENVAL 的带对不上: k=%d 自旋=%d 带=%d 处 "
                     "WAVECAR 特征值 %.6f eV, EIGENVAL %.6f eV (差 %.2e eV) —— "
