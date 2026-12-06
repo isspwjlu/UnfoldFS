@@ -949,7 +949,9 @@ def cmd_band_unfold(args: argparse.Namespace) -> int:
     # 平面波路线: 严格谱权重, 无相位约定, 无代表原子平均
     # ⚠ 参考胞与超胞**不自洽**时(vaspkit 口径), 由路径反推的超胞 k 与实际
     #   计算的 k 会差百分之几 ⇒ 放宽匹配容差(否则报"找不到 k 点")。
-    k_tol = 5e-2 if allow_mismatch else 1e-5
+    # 参考胞与超胞不自洽时(vaspkit 口径), k 的偏差可达 ~10%(晶格差 4.2% ⇒
+    # 分数坐标上的偏差同量级)⇒ 匹配容差要跟着放宽, 否则报"找不到 k 点"。
+    k_tol = 2e-1 if allow_mismatch else 1e-5
     unfolded = unfold_supercell_plane_waves(
         band_data, wavecar, tr, tr.m_eff, prim.lattice,
         prim.positions @ prim.lattice, b_prim, b_super, k_unique,
