@@ -31,8 +31,10 @@ from typing import List, Optional, Sequence, Tuple
 
 import numpy as np
 
-from .band import (assemble_band, dedup_k_points, path_distances, path_labels,
-                   path_to_super_k, plot_band, read_klabels, read_kpath,
+from .band import (assemble_band, assemble_band_spin, dedup_k_points,
+                   fit_path_rows,
+                   path_distances, path_labels, path_to_super_k, plot_band,
+                   polyline_corners, read_klabels, read_kpath,
                    weight_scale_is_skewed,
                    symmetrize_band_weights,
                    write_band_dat, write_grd, write_klabels,
@@ -928,21 +930,42 @@ def cmd_band_unfold(args: argparse.Namespace) -> int:
     #   (与 vaspkit 的 K-Path 列同义)。**不去重** —— WAVECAR 里每个 k 都有
     #   一组系数, 去重会让点数与 WAVECAR 对不上。
     use_actual_k = False
+    index_map = None
     if allow_mismatch and len(band_data.kpoints) != len(
             np.unique(np.round(k_super, 8), axis=0)):
-        k_prim_used = np.mod(np.asarray(band_data.kpoints, dtype=float)
-                             @ np.linalg.inv(tr.m_eff.astype(float)).T, 1.0)
+        # ⚠ VASP 存的 k 是 mod 1 的代表元 ⇒ 直接 mod 会丢掉"分支"信息:
+        #   La3Ni2O7 的路径 Γ-X-M-Γ-Y 里 M 与 Γ 在**超胞基**下是同一个 k
+        #   (M = Γ + (1,0,0)), mod 1 之后两段都变成 Γ ⇒ 参考胞 k 错一半
+        #   格矢 ⇒ 谱函数整段贴错位置。必须先**解卷绕**再映基。
+        # ⚠ EIGENVAL 的 k 列表还混着 MP 网格点 ⇒ 只取落在折线上的最长
+        #   连续段(网格点不在折线上)。
+        rows, k_prim_used, dist_used, corner_rows = fit_path_rows(
+            np.asarray(band_data.kpoints, dtype=float), tr.m_eff,
+            polyline_corners(path), b_prim)
         path = replace(path, k_prim=k_prim_used)
-        k_super = path_to_super_k(path.k_prim, tr.m_eff)
+        dist = dist_used
+        labels = [(path.segments[0].start_label, dist[0])]
+        for i in range(1, len(path.segments)):
+            end_label = path.segments[i - 1].end_label
+            start_label = path.segments[i].start_label
+            label = (end_label if end_label == start_label
+                     else "%s|%s" % (end_label, start_label))
+            labels.append((label, float(dist[corner_rows[i]])))
+        labels.append((path.segments[-1].end_label, float(dist[-1])))
         use_actual_k = True
-        print("路径点        : 改用**实际计算的 k 列表**(%d 个; 参考胞与超胞"
-              "不自洽, 由 KPATH.in 反推的 k 对不上)" % path.n_k, file=sys.stderr)
+        print("路径点        : 改用**实际计算的 k 列表**里的能带路径段"
+              "(%d 个, 占全部 %d 个 k; 参考胞与超胞不自洽, 由 KPATH.in 反推的"
+              " k 对不上)" % (len(rows), len(band_data.kpoints)),
+              file=sys.stderr)
     # ★ 计算的 k 点与**路径点**不是一回事(修复轮 7 / B1): 路径的相邻段共享
     # 端点, 且不同的原胞 k 可能折到同一个超胞 k ⇒ VASP 算的是**去重后**的
     # k 列表(与阶段 1 写进 KPOINTS 的完全一致), 路径点则保持原样(KLABELS /
     # unfolded_band.dat 仍是原始路径点数)。index_map 把路径点映射回已计算的 k。
     if use_actual_k:
-        k_unique, index_map = k_super, np.arange(k_super.shape[0])
+        # 展开仍按**全部**计算的 k 做(WAVECAR 的 k 与它一一对应)⇒ k_unique
+        # 是完整列表; index_map 把路径点映射回其中的行。
+        k_unique = np.asarray(band_data.kpoints, dtype=float)
+        index_map = rows
     else:
         k_unique, index_map = dedup_k_points(k_super)
 
@@ -969,11 +992,40 @@ def cmd_band_unfold(args: argparse.Namespace) -> int:
     # ★ 用**原胞的完整点群**(修复轮 6): 破坏对称性的超胞(如 3×1×1)只保留
     # 4/12 个公共操作, 用公共子群做平均会漏掉路径上其余的对称相关点。
     symmetrize = not getattr(args, "no_symmetrize", False)
+    magnetic = int(getattr(band_data, "nspin", 1)) > 1
+    # 磁性体系额外输出**自旋分辨**的 ENERGY_UP/DW.grd + WEIGHT_UP/DW.grd。
+    # ⚠ 不能在总谱的带轴上按前/后一半切分: `_pack_unfolded` 在候选内按能量
+    #   重排, 自旋简并的 AFM 会把两个自旋的带混在一起 ⇒ 用 band_spin 标签。
+    spin_spectra = None
+    if magnetic:
+        spin_spectra = assemble_band_spin(
+            unfolded, path.k_prim, index_map=index_map, mode=unfold_mode)
     if symmetrize:
         _warn_if_symmetry_undercounted(prim, _symprec(args))
-        weight = symmetrize_band_weights(
-            energy, weight, path.k_prim,
-            primitive_symmetry_ops(prim, _symprec(args)))
+        full_ops = primitive_symmetry_ops(prim, _symprec(args))
+        if magnetic:
+            # ⚠ 磁化有序的态**不是**原胞完整点群下的不变态: 把 m 映到别的方向
+            #   的操作会把态映到另一个态 ⇒ 完整点群会强加体系没有的对称性,
+            #   而且会**混自旋**。总谱用余群(m' = ±m), 自旋分辨的谱用严格子群
+            #   (m' = +m) —— 与 fs 路线同一套判据(赝矢量 m' = det(R)·R·m)。
+            m_hat = _mag_dir(getattr(args, "mag_dir", None))
+            total_ops = ops_preserving_magnetization(
+                full_ops, b_prim, m_hat, allow_sign_flip=True)
+            spin_ops = ops_preserving_magnetization(full_ops, b_prim, m_hat)
+            print("磁性对称化    : 总谱用余群 %d/%d 个操作, 自旋分辨用严格子群 "
+                  "%d 个 (mag-dir = %s)" % (
+                      len(total_ops.rotations), len(full_ops.rotations),
+                      len(spin_ops.rotations), list(np.round(m_hat, 3))),
+                  file=sys.stderr)
+        else:
+            total_ops = spin_ops = full_ops
+        weight = symmetrize_band_weights(energy, weight, path.k_prim, total_ops)
+        if spin_spectra is not None:
+            for s in list(spin_spectra):
+                e_s, w_s = spin_spectra[s]
+                spin_spectra[s] = (
+                    e_s, symmetrize_band_weights(e_s, w_s, path.k_prim,
+                                                 spin_ops))
 
     outdir = args.outdir or "bandfs"
     os.makedirs(outdir, exist_ok=True)
@@ -987,6 +1039,15 @@ def cmd_band_unfold(args: argparse.Namespace) -> int:
     write_grd(weight_path, weight)
     write_klabels(klabels_path, labels)
     write_band_dat(dat_path, dist, energy, weight)
+    spin_paths = []
+    if spin_spectra:
+        for s, (e_s, w_s) in spin_spectra.items():
+            tag = "UP" if s == 0 else "DW"
+            e_path = os.path.join(outdir, "ENERGY_%s.grd" % tag)
+            w_path = os.path.join(outdir, "WEIGHT_%s.grd" % tag)
+            write_grd(e_path, e_s)
+            write_grd(w_path, w_s)
+            spin_paths += [e_path, w_path]
 
     _print_convention_line(unfolded, tr.det)
     print("点群对称化    : " + ("已启用(按点群轨道平均路径上对称相关点的权重; "
@@ -1001,6 +1062,8 @@ def cmd_band_unfold(args: argparse.Namespace) -> int:
     print(f"已写出        : {weight_path}")
     print(f"已写出        : {klabels_path}")
     print(f"已写出        : {dat_path}")
+    for p in spin_paths:
+        print(f"已写出        : {p}")
 
     if args.no_plot:
         print("已跳过        : PNG(--no-plot)")

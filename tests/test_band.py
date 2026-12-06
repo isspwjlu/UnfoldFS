@@ -1322,3 +1322,131 @@ def test_band_e_ref_abs_is_the_default():
                                  e_min=-1.0, e_max=4.0)
     assert ax.get_ylabel() == "Energy (eV)"
     assert ax.get_ylim() == pytest.approx((-1.0, 4.0))
+
+
+# ---------------------------------------------- 实际计算的 k 拟合到 KPATH.in
+
+def _la3ni2o7_like_path():
+    """造一条 Γ-X-M-Γ-Y 的**参考胞**路径(立方参考胞 => 距离好手算)。
+
+    返回 (corners, k_prim, m) —— 角点、采样点、超胞变换矩阵。
+    """
+    m = np.array([[-1.0, 1.0, 1.0], [2.0, -2.0, 2.0], [1.0, 1.0, -1.0]])
+    corners = np.array([[0.0, 0.0, 0.0], [0.0, 0.5, 0.0], [0.0, 0.5, 0.5],
+                        [0.0, 0.0, 0.0], [0.0, 0.0, 0.5]])
+    counts = [41, 41, 58, 41]
+    segs = []
+    for i, n in enumerate(counts):
+        t = np.linspace(0.0, 1.0, n)
+        segs.append(corners[i][None, :] + t[:, None] * (corners[i + 1] - corners[i])[None, :])
+    return corners, np.vstack(segs), m
+
+
+def _vasp_style_store(k):
+    """VASP 把 k 折回 [-0.5, 0.5) 存盘 ⇒ 复现那个代表元。"""
+    k = np.mod(np.asarray(k, dtype=float), 1.0)
+    return np.where(k >= 0.5, k - 1.0, k)
+
+
+def test_fit_path_rows_finds_the_band_path_inside_a_mixed_k_list():
+    """EIGENVAL 的 k 列表混着 MP 网格点 ⇒ 只取落在折线上的最长连续段。"""
+    corners, k_prim, m = _la3ni2o7_like_path()
+    b_prim = 2.0 * np.pi * np.eye(3)
+    mesh = np.array([[i / 9.0, j / 5.0, k / 2.0]
+                     for k in range(2) for j in range(3) for i in range(5)])
+    k_all = np.vstack([mesh, k_prim @ m.T])
+    k_all = _vasp_style_store(k_all)
+    rows, k_fit, dist, corner_rows = band.fit_path_rows(
+        k_all, m, corners, b_prim)
+    assert len(rows) == len(k_prim)
+    assert rows[0] == len(mesh)
+    np.testing.assert_allclose(k_fit, k_prim, atol=1e-12)
+
+
+def test_fit_path_rows_keeps_the_m_point_distinct_from_gamma():
+    """M 与 Γ 在**超胞基**下是同一个 k ⇒ mod 1 之后必须靠解卷绕区分。
+
+    M = (0, ½, ½) ⇒ 超胞基 (1, 0, 0) ≡ Γ ⇒ VASP 存成同一个数。
+    若直接 mod 1 再映基, M→Γ 那一整段的参考胞 k 会错半个格矢。
+    """
+    corners, k_prim, m = _la3ni2o7_like_path()
+    b_prim = 2.0 * np.pi * np.eye(3)
+    k_all = _vasp_style_store(k_prim @ m.T)
+    rows, k_fit, dist, corner_rows = band.fit_path_rows(
+        k_all, m, corners, b_prim)
+    # 角点顺序: Γ X M Γ Y
+    np.testing.assert_allclose(k_fit[corner_rows[0]], [0.0, 0.0, 0.0], atol=1e-12)
+    np.testing.assert_allclose(k_fit[corner_rows[1]], [0.0, 0.5, 0.0], atol=1e-12)
+    np.testing.assert_allclose(k_fit[corner_rows[2]], [0.0, 0.5, 0.5], atol=1e-12)
+    np.testing.assert_allclose(k_fit[corner_rows[3]], [0.0, 0.0, 0.0], atol=1e-12)
+    np.testing.assert_allclose(k_fit[corner_rows[4]], [0.0, 0.0, 0.5], atol=1e-12)
+    # 立方参考胞: Γ→X = π, X→M = π, M→Γ = π√2, Γ→Y = π
+    np.testing.assert_allclose([dist[c] for c in corner_rows],
+                               [0.0, np.pi, 2 * np.pi, 2 * np.pi + np.pi * np.sqrt(2),
+                                3 * np.pi + np.pi * np.sqrt(2)], atol=1e-10)
+
+
+def test_unwrap_k_path_restores_a_continuous_sequence():
+    """VASP 的 mod-1 代表元 ⇒ 解卷绕后相邻步长回到真实值。
+
+    ⚠ 解卷绕只能消除**歧义小于半格**的情况: 步长恰好 ±½ 的点在 mod 1 之后
+    与另一个点不可区分(实测 La3Ni2O7 的真实步长 ≤ 0.031, 不受影响)。
+    """
+    raw = np.array([[0.0, 0.0, 0.0], [0.25, -0.5, 0.25], [0.5, -1.0, 0.5],
+                    [-0.5, 0.0, -0.5]])
+    stored = _vasp_style_store(raw)
+    out = band.unwrap_k_path(stored)
+    # 前两步的步长都在半格以内 ⇒ 逐步都能唯一还原
+    np.testing.assert_allclose(out[:2], raw[:2], atol=1e-12)
+    # 第三步的 y 分量恰好是 ±½ ⇒ 只能保证"连续", 不能保证具体分支
+    assert abs(float(out[2][1] - out[1][1])) <= 0.5 + 1e-12
+
+
+def test_unwrap_k_path_keeps_the_real_path_continuous():
+    """真实路径(步长 ≤ 0.031)上解卷绕后每段的步长恒定 ⇒ 路径连续。"""
+    _corners, k_prim, m = _la3ni2o7_like_path()
+    stored = _vasp_style_store(k_prim @ m.T)
+    out = band.unwrap_k_path(stored)
+    step = np.diff(out, axis=0)
+    # 每段内的步长必须完全一样(段界处允许不同)
+    for lo, hi in ((0, 40), (41, 80), (82, 138), (140, 180)):
+        np.testing.assert_allclose(step[lo:hi],
+                                   np.tile(step[lo], (hi - lo, 1)), atol=1e-9)
+
+
+# ------------------------------------------------ 自旋分辨的能带组装
+
+class _FakeUnfolded:
+    """最小的展开结果替身: 1 个 k、1 个候选、4 条带(2 个自旋各 2 条)。"""
+
+    def __init__(self, band_spin):
+        self.k_cand = np.zeros((1, 1, 3))
+        self.valid = np.ones((1, 1, 4), dtype=bool)
+        self.energies = np.array([[[1.0, 2.0, 3.0, 4.0]]])
+        self.weights = np.array([[[0.1, 0.2, 0.3, 0.4]]])
+        self.band_spin = np.array([[band_spin]], dtype=int)
+        self.band_energies = np.array([[1.0, 2.0, 3.0, 4.0]])
+        self.band_weights = np.array([[[0.1, 0.2, 0.3, 0.4]]])
+
+
+def test_assemble_band_spin_splits_by_spin_label_not_by_row():
+    """assign 模式必须按 band_spin 标签拆分 —— 候选内已按能量重排, 自旋交错。
+
+    行切分(前一半=自旋0)只在**未重排**的 full 模式成立; 重排之后按行切会
+    把两个自旋的带混在一起(AFM 自旋简并时尤其隐蔽)。
+    """
+    fx = _FakeUnfolded([0, 1, 0, 1])
+    out = band.assemble_band_spin(fx, np.zeros((1, 3)))
+    assert set(out) == {0, 1}
+    np.testing.assert_allclose(out[0][0][:, 0], [1.0, 3.0])
+    np.testing.assert_allclose(out[1][0][:, 0], [2.0, 4.0])
+    np.testing.assert_allclose(out[0][1][:, 0], [0.1, 0.3])
+    np.testing.assert_allclose(out[1][1][:, 0], [0.2, 0.4])
+
+
+def test_assemble_band_spin_full_mode_slices_the_eigenval_band_axis():
+    """full 模式的带轴 = EIGENVAL 带轴 ⇒ 按 n_per_spin 切分。"""
+    fx = _FakeUnfolded([0, 0, 1, 1])
+    out = band.assemble_band_spin(fx, np.zeros((1, 3)), mode="full")
+    np.testing.assert_allclose(out[0][0][:, 0], [1.0, 2.0])
+    np.testing.assert_allclose(out[1][0][:, 0], [3.0, 4.0])

@@ -49,11 +49,13 @@ from .geometry import SymmetryOps, periodic_distance
 __all__ = [
     "PathSegment", "BandPath", "read_kpath", "path_distances", "path_labels",
     "path_to_super_k", "write_kpoints_explicit", "write_grd", "write_klabels",
-    "write_band_dat", "select_zero_candidate", "assemble_band", "mirror_path",
+    "write_band_dat", "select_zero_candidate", "assemble_band",
+    "assemble_band_spin", "mirror_path",
     "plot_band", "read_klabels", "KLABELS_HEADER", "KLABELS_TIP",
     "GRD_FIELD_WIDTH", "CANDIDATE_TOL", "KPOINT_DEDUP_TOL", "dedup_k_points",
     "K_PATH_AXIS_LABEL", "plot_caption",
     "symmetrize_band_weights",
+    "unwrap_k_path", "polyline_corners", "fit_path_rows",
 ]
 
 # vaspkit 的 .grd 每个数值占 14 列("%14.6f"); 行长 = 14 x 列数
@@ -208,6 +210,112 @@ def path_to_super_k(k_prim: np.ndarray, m_eff: np.ndarray) -> np.ndarray:
     m = np.asarray(m_eff, dtype=float)
     k = np.asarray(k_prim, dtype=float)
     return np.mod(k @ m.T, 1.0)
+
+
+def unwrap_k_path(k: np.ndarray) -> np.ndarray:
+    """把 VASP 存的 k(mod 1 的代表元)还原成**连续**的序列。
+
+    VASP 把每个 k 折回 ``[-0.5, 0.5)`` 存盘 ⇒ 沿路径会出现"跳变"(如
+    La3Ni2O7 的 M 点存成 ``(0, 0, 0)``, 与 Γ 撞在一起)。这里对每个点挑
+    "离上一点最近"的等价代表(逐分量加减整数)⇒ 序列恢复连续。
+
+    ⚠ **必须在基变换之前做**: ``M⁻¹`` 含 1/2、1/4 ⇒ 超胞 k 差一个整矢量,
+    参考胞 k 就差半个格矢 —— mod 1 之后**不可恢复**。
+    """
+    out = np.array(k, dtype=float)
+    for i in range(1, len(out)):
+        d = out[i] - out[i - 1]
+        out[i] = out[i - 1] + (d - np.round(d))
+    return out
+
+
+def polyline_corners(path: BandPath) -> np.ndarray:
+    """折线的高对称点(原胞分数坐标) -> (n_corner, 3)。
+
+    KPATH.in 每段写两行(起点 + 终点), 相邻两段共享端点 ⇒ 去重后就是
+    Γ-X-M-Γ-Y 这样的角点序列。
+    """
+    segs = path.segments
+    corners = [np.asarray(segs[0].start, dtype=float)]
+    for seg in segs:
+        corners.append(np.asarray(seg.end, dtype=float))
+    return np.asarray(corners, dtype=float)
+
+
+def _polyline_foot(cart: np.ndarray, corners_cart: np.ndarray
+                   ) -> Tuple[np.ndarray, np.ndarray]:
+    """把点投影到折线上 -> (垂距, 沿线距离)。"""
+    seg_len = np.linalg.norm(np.diff(corners_cart, axis=0), axis=1)
+    cum = np.concatenate([[0.0], np.cumsum(seg_len)])
+    best = np.full(len(cart), np.inf)
+    along = np.zeros(len(cart))
+    for i in range(len(seg_len)):
+        p0, p1 = corners_cart[i], corners_cart[i + 1]
+        v = p1 - p0
+        vv = float(np.dot(v, v))
+        if vv <= 0:
+            continue
+        rel = cart - p0
+        t = (rel @ v) / vv
+        ok = (t >= -1e-9) & (t <= 1.0 + 1e-9)
+        tc = np.clip(t, 0.0, 1.0)
+        perp = np.linalg.norm(rel - tc[:, None] * v, axis=1)
+        better = ok & (perp < best)
+        best[better] = perp[better]
+        along[better] = cum[i] + t[better] * seg_len[i]
+    return best, along
+
+
+def fit_path_rows(k_super: np.ndarray, m_eff: np.ndarray,
+                  corners_prim: np.ndarray, b_prim: np.ndarray,
+                  tol: float = 1e-3
+                  ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """把**实际计算的** k 列表拟合到 KPATH.in 的折线上。
+
+    用于"计算用的 KPOINTS 不是本工具生成的"的情形(vaspkit 口径: 参考胞与
+    超胞不自洽, 且 k 列表里混着 MP 网格点)。步骤:
+
+    1. 解卷绕 k 列表(见 :func:`unwrap_k_path`);
+    2. 映到参考胞基(``k_ref = k_super·M⁻ᵀ``, **不**再 mod 1);
+    3. 取落在折线上的**最长连续段** —— 这就是能带路径(网格点不在折线上);
+    4. 沿线距离按参考胞倒格矢累加(与 vaspkit 的 KLABELS 同口径)。
+
+    返回 ``(rows, k_prim, dist, corner_rows)``: 路径行号、这些行的参考胞
+    分数坐标、沿线距离、每个角点在路径中的行号。
+    """
+    k_super = np.atleast_2d(np.asarray(k_super, dtype=float))
+    m_inv_t = np.linalg.inv(np.asarray(m_eff, dtype=float)).T
+    k_ref = unwrap_k_path(k_super) @ m_inv_t
+    corners = np.atleast_2d(np.asarray(corners_prim, dtype=float))
+    b = np.asarray(b_prim, dtype=float)
+    perp, _ = _polyline_foot(k_ref @ b, corners @ b)
+    on = perp < tol
+    idx = np.flatnonzero(on)
+    if idx.size == 0:
+        raise ValueError(
+            "实际计算的 k 点没有一个落在 KPATH.in 的折线上(最近垂距 %.3e) —— "
+            "检查 TRANSMAT.in 与 KPATH.in 的基约定" % float(perp.min()))
+    chunks = np.split(idx, np.flatnonzero(np.diff(idx) != 1) + 1)
+    run = max(chunks, key=len)
+    rows = run
+    k_prim = k_ref[rows]
+    cart = k_prim @ b
+    step = np.linalg.norm(np.diff(cart, axis=0), axis=1)
+    dist = np.concatenate([[0.0], np.cumsum(step)])
+    # 角点行号: 沿路径顺序依次匹配(Γ 在路径上出现两次, 必须按顺序配对)
+    corner_rows = np.zeros(len(corners), dtype=int)
+    start = 0
+    for ic, c in enumerate(corners):
+        d = np.abs(np.mod(k_prim[start:] - c[None, :], 1.0))
+        d = np.minimum(d, 1.0 - d).max(axis=1)
+        j = int(np.argmin(d))
+        if float(d[j]) > tol:
+            raise ValueError(
+                "KPATH.in 的角点 %s 在路径上找不到(最近的点周期距离 %.3e)"
+                % (c.tolist(), float(d[j])))
+        corner_rows[ic] = start + j
+        start = start + j
+    return rows, k_prim, dist, corner_rows
 
 
 # ------------------------------------------------------------------ 写出
@@ -428,6 +536,75 @@ def assemble_band(unfolded, k_prim: np.ndarray, tol: float = CANDIDATE_TOL,
             energies[m:, i] = e[-1] if m else 0.0
             weights[m:, i] = 0.0
     return energies, weights
+
+
+def assemble_band_spin(unfolded, k_prim: np.ndarray, tol: float = CANDIDATE_TOL,
+                       *, index_map: Optional[np.ndarray] = None,
+                       mode: str = "assign"
+                       ) -> dict:
+    """按**自旋分量**分别组装能带与权重: ``{spin: (energies, weights)}``。
+
+    磁性体系的 EIGENVAL 带轴是 [自旋0 的带..., 自旋1 的带...], 而
+    ``_pack_unfolded`` 在候选内**按能量重排** —— 重排之后前一半带不再是
+    自旋0(自旋简并的 AFM 尤其如此)⇒ 不能按行切分。这里用展开结果自带的
+    ``band_spin`` 标签把每个候选里的带分到各自的自旋, 再各自组装成
+    ``(n_band, n_path)`` 矩阵。
+
+    ``mode='full'`` 时带轴就是 EIGENVAL 的带轴(不重排), 自旋按
+    ``n_per_spin = n_band // nspin`` 切分; 非磁性时等价于 ``assemble_band``。
+
+    ⚠ 每个自旋的带数可能不同 ⇒ 各自的行数独立, 不足的行用"该 k 的最高带
+    能量 + 权重 0"补位(与 ``assemble_band`` 同口径)。
+    """
+    if mode not in ("assign", "full"):
+        raise ValueError(f"mode 只能是 'assign' 或 'full', 给出 {mode!r}")
+    k_prim = np.atleast_2d(np.asarray(k_prim, dtype=float))
+    n_path = k_prim.shape[0]
+    if index_map is None:
+        index_map = np.arange(n_path)
+    index_map = np.asarray(index_map, dtype=int)
+    spin_raw = getattr(unfolded, "band_spin", None)
+    nspin = 1
+    if spin_raw is not None:
+        nspin = max(nspin, int(np.asarray(spin_raw).max()) + 1)
+    per_spin: dict = {s: [] for s in range(nspin)}
+    for i in range(n_path):
+        row = int(index_map[i])
+        j = select_zero_candidate(unfolded.k_cand[row], k_prim[i], tol)
+        if mode == "full":
+            e = np.asarray(unfolded.band_energies[row], dtype=float)
+            w = np.asarray(unfolded.band_weights[row, j], dtype=float)
+            n_per = e.size // nspin
+            for s in range(nspin):
+                sl = slice(s * n_per, (s + 1) * n_per)
+                per_spin[s].append((e[sl], w[sl]))
+            continue
+        valid = unfolded.valid[row, j]
+        e = np.asarray(unfolded.energies[row, j], dtype=float)[valid]
+        w = np.asarray(unfolded.weights[row, j], dtype=float)[valid]
+        if spin_raw is None:
+            per_spin[0].append((e, w))
+            continue
+        s_arr = np.asarray(spin_raw[row, j])[valid]
+        for s in range(nspin):
+            m = s_arr == s
+            per_spin[s].append((e[m], w[m]))
+    out: dict = {}
+    for s, pk in per_spin.items():
+        n_band = max((x.size for x, _ in pk), default=0)
+        if n_band == 0:
+            continue
+        energies = np.zeros((n_band, n_path))
+        weights = np.zeros((n_band, n_path))
+        for i, (e, w) in enumerate(pk):
+            m = int(e.size)
+            energies[:m, i] = e
+            weights[:m, i] = w
+            if m < n_band:
+                energies[m:, i] = e[-1] if m else 0.0
+                weights[m:, i] = 0.0
+        out[s] = (energies, weights)
+    return out
 
 
 def _path_orbits(k_prim: np.ndarray, ops: SymmetryOps,
