@@ -1178,11 +1178,23 @@ def cmd_fs(args: argparse.Namespace) -> int:
         print(f"主峰能量 E*: 闸门内 {n_ok} 点, |E*-E_F| 最大 "
               f"{np.max(np.abs(crest[finite] - slice_.e_f)):.4f} eV "
               f"(闸门上限 {args.max_shift:g} eV)")
-
     if not curves:
+
         print("错误: 没有取到任何费米面"
               "曲线 —— 检查 E_F、展宽与网格。",
               file=sys.stderr)
+        # 说清**为什么**: 脊顶场 E*−E_F 必须**变号**才有零等值线。整片都在
+        # E_F 的同一侧 ⇒ 主峰选错了带(网格太粗或 E_F 选错)⇒ 调闸门没用。
+        finite = np.isfinite(crest)
+        if finite.any():
+            diff = crest[finite] - slice_.e_f
+            print("  诊断: 脊顶场 E*−E_F ∈ [%+.3f, %+.3f] eV (%d 点) ⇒ %s"
+                  % (float(diff.min()), float(diff.max()), int(finite.sum()),
+                     "**不变号** ⇒ 主峰始终在 E_F 同一侧 ⇒ 这不是费米面"
+                     "(网格太粗 / E_F 选错)"
+                     if (diff.min() > 0 or diff.max() < 0) else
+                     "变号了但等值线被 NaN 打断 ⇒ 闸门太严"),
+                  file=sys.stderr)
         return 1
     # 论文里的"过 E_F 的带相对 E_F 的偏移"：在**提取出的曲线**上逐顶点找
     # 能量最接近 E_F 的有效带（脊顶上它 ~ 网格残差, 等值面(两壁)上它 ~ 0.07 eV）。

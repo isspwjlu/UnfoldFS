@@ -75,7 +75,7 @@ def load3d(npz_path: str, spin=None):
 
 def crest3d(a, e_grid, e_f, sigma, *, win=0.20, max_shift=0.25,
              min_weight_frac=0.02, blur_cells=1.0, b2d=None, b3d=None,
-             wref=None):
+             wref=None, blur3d_cells=0.0):
     """逐 kz 层取脊顶场, 拼成 (n1, n2, n3) —— 三道闸门与 2D 管线一致。
 
     ① 峰必须是**真的局域极大**(A[j-1] < A[j] > A[j+1]);
@@ -103,6 +103,8 @@ def crest3d(a, e_grid, e_f, sigma, *, win=0.20, max_shift=0.25,
             a_ef = a[:, :, k3, int(np.argmin(np.abs(e_grid - e_f)))]
             c = np.where(a_ef >= min_weight_frac * wref, c, np.nan)
         out[:, :, k3] = c
+    if blur3d_cells:
+        out = blur3d(out, blur3d_cells, b3d)
     return out
 
 
@@ -130,6 +132,123 @@ def refine_slices(crest, weight, b_plane, sigma_cells, n_out):
         wvals = P.sample_equiv(weight[:, :, k3], cart, b_plane, sigma_cells)
         wout[:, :, k3] = wvals.reshape(n_out, n_out)
     return out, wout, f
+
+
+def symmetrize3d(field, ops, b_prim):
+    """三维场的**点群轨道平均**(NaN 安全)。
+
+    为什么必需: 脊顶场 E*(k) 取的是"主峰"的能量, 而主峰在对称相关点上可能
+    属于**不同的带** ⇒ E* 不协变 ⇒ 零等值面会碎成一地麻点 ✗。
+    二维管线靠 symmetrize_field 解决 ✓, 三维要自己写一份。
+
+    ⚠ 操作必须**保持该切片平面**(把别的 kz 层的点混进来等于把不同平面平均)。
+    """
+    from unfoldfs.geometry import rotation_inverse
+    f = np.asarray(field, dtype=float)
+    n1, n2, n3 = f.shape
+    idx = np.arange(n1 * n2 * n3)
+    frac = np.column_stack([(idx // (n2 * n3)) / n1,
+                             ((idx // n3) % n2) / n2,
+                             (idx % n3) / n3])
+    vals = f.ravel()
+    out = np.zeros_like(vals)
+    cnt = np.zeros_like(vals)
+    for r in np.asarray(ops):
+        f2 = np.mod(frac @ rotation_inverse(r), 1.0)
+        i2 = np.rint(f2[:, 0] * n1).astype(int) % n1
+        j2 = np.rint(f2[:, 1] * n2).astype(int) % n2
+        k2 = np.rint(f2[:, 2] * n3).astype(int) % n3
+        img = vals[(i2 * n2 + j2) * n3 + k2]
+        ok = np.isfinite(img)
+        np.add.at(out, (i2 * n2 + j2) * n3 + k2, np.where(ok, img, 0.0))
+        np.add.at(cnt, (i2 * n2 + j2) * n3 + k2, ok.astype(float))
+    res = np.where(cnt > 0, out / np.maximum(cnt, 1e-12), np.nan)
+    return res.reshape(f.shape)
+
+
+def blur3d(field, sigma_cells, b_prim, rmax=2.0):
+    """三维的笛卡尔等距高斯模糊(周期边界, NaN 安全)。
+
+    二维模糊只处理切片平面内 ✗ —— 三维的脊顶场在 kz 方向也会"换带"跳变
+    ⇒ 不模糊的话等值面会碎成一地麻点 ✗。
+    """
+    b = np.asarray(b_prim, dtype=float)
+    h = float(np.linalg.norm(b[0]))
+    sigma = sigma_cells * h
+    R = int(max(1, np.ceil(rmax * sigma / h)))
+    offs, wts = [], []
+    for a in range(-R, R + 1):
+        for c in range(-R, R + 1):
+            for e in range(-R, R + 1):
+                if a == 0 and c == 0 and e == 0:
+                    continue
+                d = a * b[0] + c * b[1] + e * b[2]
+                r = float(np.linalg.norm(d))
+                if r > rmax * sigma:
+                    continue
+                offs.append((a, c, e))
+                wts.append(np.exp(-r * r / (2.0 * sigma * sigma)))
+    if not offs:
+        return field
+    wts = np.asarray(wts)
+    wts = wts / wts.sum()
+    num = np.zeros_like(field)
+    den = np.zeros_like(field)
+    for (a, c, e), w in zip(offs, wts):
+        sh = np.roll(np.roll(np.roll(field, -a, axis=0), -c, axis=1), -e, axis=2)
+        ok = np.isfinite(sh)
+        num += w * np.where(ok, sh, 0.0)
+        den += w * ok
+    return np.where(den > 0, num / np.maximum(den, 1e-12), np.nan)
+
+
+def fs_surface(crest, b_prim, e_f, level=0.0):
+    """脊顶场的零等值面 -> 三维费米面**面**(marching cubes)。
+
+    为什么不用"一叠等值线": 32 个切片的等值线堆在一起看着像一块板 ✗,
+    不像费米面。真正的费米面是**面** ⇒ 用零等值面。
+
+    ⚠ **周期平铺**: 谱函数在原胞基下周期 ⇒ 场也是周期的 ⇒ 直接在
+      12/32 个点上提等值面会把跨边界的面切掉(Γ 附近的面会被切成四块 ✗)。
+      ⇒ 先 3×3×3 平铺, 在中间那一块上取面(= 完整的一个费米面)✓。
+    ⚠ 闸门外的 NaN 要换成**负的大数**(不是 0!)⇒ 等值面不会在那里出现 ✓。
+    """
+    import pyvista as pv
+    from skimage.measure import marching_cubes
+    b = np.asarray(b_prim, dtype=float)
+    f = np.asarray(crest, dtype=float)
+    f = np.where(np.isfinite(f), f - e_f, -1.0e3)
+    n1, n2, n3 = f.shape
+    tiled = np.tile(f, (3, 3, 3))
+    # 笛卡尔坐标: 分数 (x, y, z) -> x·b1 + y·b2 + z·b3
+    # marching_cubes 给的是**数组下标**坐标 ⇒ 换算回分数坐标再映到笛卡尔
+    verts, faces, _, _ = marching_cubes(tiled, level=level)
+    # ⚠ 闸门外的 NaN 被换成了 -1e3 ⇒ marching cubes 会在**有效区与无效区的
+    #   边界**上生成一层面(那不是费米面 ✗)⇒ 把沾到无效区的三角形删掉。
+    # ⚠ 把无效区**膨胀一格**再屏蔽: 有效区与无效区的交界上 marching cubes
+    #   会长出一层面(边界三角形 ✓)⇒ 不膨胀就留下一圈麻点 ✗
+    from scipy.ndimage import binary_dilation
+    valid_t = binary_dilation(np.tile(np.isfinite(f), (3, 3, 3)),
+                              iterations=1)
+    vi = np.clip(np.rint(verts).astype(int), 0,
+                 np.array(valid_t.shape) - 1)
+    v_ok = valid_t[vi[:, 0], vi[:, 1], vi[:, 2]]
+    faces = faces[v_ok[faces].all(axis=1)]
+    frac = (verts - np.array([n1, n2, n3], dtype=float)) / np.array(
+        [n1, n2, n3], dtype=float)
+    # 只留中间那一块(一个完整的费米面; 平铺后外面两圈是它的周期像)
+    inside = np.all(np.abs(frac) <= 0.5 + 1e-6, axis=1)
+    faces = faces[inside[faces].all(axis=1)]
+    if not len(faces):
+        return pv.PolyData()
+    # 只保留用到的顶点(否则孤立点会被当成点云画出来 ✗)
+    used = np.unique(faces)
+    remap = np.full(len(verts), -1, dtype=int)
+    remap[used] = np.arange(len(used))
+    surf = pv.PolyData((frac @ b)[used])
+    surf.faces = np.hstack([np.full((len(faces), 1), 3, dtype=np.int64),
+                            remap[faces].astype(np.int64)]).ravel()
+    return surf
 
 
 def _inside_bz(points, b_prim):
@@ -320,7 +439,8 @@ def _tube(points, radius, nside=10):
 
 
 def render_panel(curves, wire_pts, wire_edges, out_png, *, color="#3b6fd4",
-                 radius=0.035, size=(760, 700), direction=(0.05, -0.16, 0.99)):
+                 radius=0.035, size=(760, 700), direction=(0.05, -0.16, 0.99),
+                 surface=None):
     """一个面板: BZ 线框(红)+ 费米面曲线(蓝)。VTK 没有中文字形 ⇒ 标题在
     matplotlib 里加。"""
     pv.OFF_SCREEN = True
@@ -332,6 +452,9 @@ def render_panel(curves, wire_pts, wire_edges, out_png, *, color="#3b6fd4",
         [np.full((len(wire_edges), 1), 2, dtype=np.int64),
          wire_edges.astype(np.int64)]).ravel()
     pl.add_mesh(edges, color="crimson", line_width=3.0)
+    if surface is not None and surface.n_points:
+        pl.add_mesh(surface, color=color, smooth_shading=True, specular=0.25,
+                    opacity=0.95)
     tubes = []
     for c in curves:
         t = _tube(c, radius)
@@ -380,6 +503,14 @@ def main():
                     help="每层的脊顶场用协变高斯插值重建到 N×N(0 = 不重建)")
     ap.add_argument("--sigma-cells", type=float, default=1.5)
     ap.add_argument("--radius", type=float, default=0.035)
+    ap.add_argument("--no-sym", action="store_true",
+                    help="不做点群轨道平均(磁性体系默认做: 保持磁化方向 + "
+                         "保持切片平面的子群)")
+    ap.add_argument("--blur3d", type=float, default=0.0,
+                    help="三维脊顶场的笛卡尔等距模糊宽度(网格格); 画等值面时"
+                         "需要(不模糊会碎成麻点)")
+    ap.add_argument("--surface", action="store_true",
+                    help="画**零等值面**(真正的费米面), 而不是一叠等值线")
     ap.add_argument("--lang", choices=["zh", "en"], default="zh")
     ap.add_argument("--note", default="")
     ap.add_argument("--suptitle", default="")
@@ -388,6 +519,11 @@ def main():
     prim = read_poscar(args.prim)
     b_prim = np.asarray(reciprocal(prim.lattice))
     wire_pts, wire_edges = bz_wireframe(b_prim)
+    import plot_fs as _P
+    ops, _ = _P.get_ops(prim)
+    with np.load(args.npz, allow_pickle=True) as _d:
+        nspin_npz = 1 if "nspin" not in _d.files else int(
+            np.asarray(_d["nspin"]).reshape(-1)[0])
 
     spin_specs = [s.strip() for s in args.spins.split(",") if s.strip()]
     titles = ([t.strip() for t in args.titles.split(",")]
@@ -408,7 +544,26 @@ def main():
         crest = crest3d(a, e_grid, e_f, sigma,
                         min_weight_frac=args.wmin, blur_cells=args.blur,
                         b2d=np.asarray(b_prim)[:2, :2],
-                        b3d=np.asarray(b_prim), wref=wref)
+                        b3d=np.asarray(b_prim), wref=wref,
+                        blur3d_cells=args.blur3d)
+        if not args.no_sym and nspin_npz > 1:
+            # 磁性体系: 只用"保持磁化方向且保持切片平面"的操作
+            from unfoldfs.geometry import (ops_preserving_magnetization,
+                                           ops_preserving_plane)
+            from unfoldfs.geometry import SymmetryOps
+            ops_all = SymmetryOps(np.asarray(ops), np.zeros((len(ops), 3)))
+            mag_ops = ops_preserving_magnetization(
+                ops_all, np.asarray(b_prim),
+                (0.0, 0.0, 1.0), allow_sign_flip=(spin is None))
+            plane_ops = ops_preserving_plane(ops_all, 2, 0.0)
+            plane_set = {tuple(int(x) for x in np.asarray(r).ravel())
+                         for r in np.asarray(plane_ops.rotations)}
+            keep = [i for i, r in enumerate(np.asarray(mag_ops.rotations))
+                    if tuple(int(x) for x in np.asarray(r).ravel())
+                    in plane_set]
+            sub = SymmetryOps(np.asarray(mag_ops.rotations)[keep],
+                              np.asarray(mag_ops.translations)[keep])
+            crest = symmetrize3d(crest, sub, b_prim)
         a_ef3d = a[:, :, :, int(np.argmin(np.abs(e_grid - e_f)))]
         if args.refine > 0:
             # 切片平面内的 2×2 基: 网格的分数坐标在**原胞基**里 ⇒ 必须用
@@ -431,8 +586,10 @@ def main():
                               b_prim, mask=args.mask, wmin=args.wmin,
                               b3d=np.asarray(b_prim), weight=w_ref3d,
                               wref=wref)
+        surf = fs_surface(crest, b_prim, e_f) if args.surface else None
         png = os.path.join(tmp, "p%d.png" % i)
-        render_panel(curves, wire_pts, wire_edges, png, radius=args.radius)
+        render_panel(curves, wire_pts, wire_edges, png, radius=args.radius,
+                     surface=surf)
         pngs.append(png)
         print("%s: %d 段曲线" % (spec, len(curves)))
 
