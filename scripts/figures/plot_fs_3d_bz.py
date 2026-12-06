@@ -153,7 +153,7 @@ def symmetrize3d(field, ops, b_prim):
     vals = f.ravel()
     out = np.zeros_like(vals)
     cnt = np.zeros_like(vals)
-    for r in np.asarray(ops):
+    for r in np.asarray(ops.rotations if hasattr(ops, "rotations") else ops):
         f2 = np.mod(frac @ rotation_inverse(r), 1.0)
         i2 = np.rint(f2[:, 0] * n1).astype(int) % n1
         j2 = np.rint(f2[:, 1] * n2).astype(int) % n2
