@@ -661,20 +661,22 @@ def cmd_unfold(args: argparse.Namespace) -> int:
     spin_ops = None
     total_ops = full_ops
     if symmetrize and int(getattr(band, "nspin", 1)) > 1:
-        # 磁性体系: 磁化有序的态**不是**完整点群下的不变态 —— 把磁化方向映到
-        # 别的方向的操作会把态映到**另一个态** ⇒ 对称化会强加一个体系没有的
-        # 对称性 ⇒ 总谱只能在"余群"(m' = ±m)里对称化; 自旋分辨的谱更严:
-        # 只能在"保持磁化方向"的子群(m' = +m)里对称化。
-        # ⚠ 磁矩是**赝矢量**: 镜像会翻转磁矩 ⇒ 判据用 det(R)·R·m。
+        # 磁性体系:
+        # * **总谱**(A_spin0 + A_spin1)用**原胞完整点群**对称化。总谱是自旋
+        #   和, 磁化方向在其中不可见; 四方结构的 X/Y 等对称等价方向应给出
+        #   相同的展开权重。实测 La3Ni2O7(I4pri): 只取余群(m'=±m, 2/8 个
+        #   操作)时 X 的四个方向 0.146/0.279 不等, 用完整点群平均后统一为
+        #   0.106。
+        # * **自旋分辨**的谱仍用"保持磁化方向"的严格子群(m' = +m): 翻转
+        #   磁矩的操作把 ↑ 映到 ↓ ⇒ 不能参与自旋分辨谱的平均。
+        # ⚠ 磁矩是**赝矢量**: 严格子群的判据用 det(R)·R·m。
         m_hat = _mag_dir(getattr(args, "mag_dir", None))
-        total_ops = ops_preserving_magnetization(full_ops, b_prim, m_hat,
-                                                 allow_sign_flip=True)
+        total_ops = full_ops
         spin_ops = ops_preserving_magnetization(full_ops, b_prim, m_hat)
-        print("磁性体系      : 总谱按**余群**(m' = ±m, %d/%d 个操作)对称化; "
-              "自旋分辨的谱按**保持磁化方向**的子群(m' = +m, %d 个操作)对称化"
+        print("磁性体系      : 总谱按原胞**完整点群**(%d 个操作)对称化; "
+              "自旋分辨的谱按**保持磁化方向**的严格子群(m' = +m, %d 个操作)"
               "(磁化方向 %s; ISPIN=2 的共线磁化默认沿 z)"
-              % (len(total_ops.rotations), len(full_ops.rotations),
-                 len(spin_ops.rotations), m_hat))
+              % (len(total_ops.rotations), len(spin_ops.rotations), m_hat))
     _warn_if_symmetry_undercounted(prim, _symprec(args))
     n_common = int(gm.ops.rotations.shape[0])
 
@@ -1004,18 +1006,17 @@ def cmd_band_unfold(args: argparse.Namespace) -> int:
         _warn_if_symmetry_undercounted(prim, _symprec(args))
         full_ops = primitive_symmetry_ops(prim, _symprec(args))
         if magnetic:
-            # ⚠ 磁化有序的态**不是**原胞完整点群下的不变态: 把 m 映到别的方向
-            #   的操作会把态映到另一个态 ⇒ 完整点群会强加体系没有的对称性,
-            #   而且会**混自旋**。总谱用余群(m' = ±m), 自旋分辨的谱用严格子群
-            #   (m' = +m) —— 与 fs 路线同一套判据(赝矢量 m' = det(R)·R·m)。
+            # 总谱(A_spin0+A_spin1)用**完整点群**: 总谱是自旋和, 磁化方向
+            # 不可见, 四方结构的对称等价方向应给出相同权重(实测 I4pri: X 的
+            # 4 个方向用完整点群平均后统一; 余群 m'=±m 只有 2/8 个操作, 不够)。
+            # 自旋分辨的谱仍用严格子群(m' = +m), 翻转磁矩的操作会混 ↑↓。
             m_hat = _mag_dir(getattr(args, "mag_dir", None))
-            total_ops = ops_preserving_magnetization(
-                full_ops, b_prim, m_hat, allow_sign_flip=True)
+            total_ops = full_ops
             spin_ops = ops_preserving_magnetization(full_ops, b_prim, m_hat)
-            print("磁性对称化    : 总谱用余群 %d/%d 个操作, 自旋分辨用严格子群 "
+            print("磁性对称化    : 总谱用完整点群 %d 个操作, 自旋分辨用严格子群 "
                   "%d 个 (mag-dir = %s)" % (
-                      len(total_ops.rotations), len(full_ops.rotations),
-                      len(spin_ops.rotations), list(np.round(m_hat, 3))),
+                      len(total_ops.rotations), len(spin_ops.rotations),
+                      list(np.round(m_hat, 3))),
                   file=sys.stderr)
         else:
             total_ops = spin_ops = full_ops
@@ -1210,15 +1211,15 @@ def cmd_fs(args: argparse.Namespace) -> int:
     # --- 协变性诊断: 原始谱 vs 对称化后的谱 ---
     if not args.no_covariance:
         ops = primitive_symmetry_ops(prim, symprec=args.symprec)
-        # ⚠ 磁性体系: 诊断必须用**同一个**群(余群)—— 用完整点群会永远报
-        #   "不协变"(磁化有序的态本来就不是完整点群下的不变态)。
-        if nspin_npz > 1:
+        # ⚠ 总谱的对称化用**完整点群**(见 cmd_unfold); 诊断必须用同一个群。
+        #   自旋分辨的谱(spin_sel != total)才用严格子群。
+        if nspin_npz > 1 and spin_sel != "total":
             ops = ops_preserving_magnetization(
-                ops, b_prim, _mag_dir(getattr(args, "mag_dir", None)),
-                allow_sign_flip=True)
+                ops, b_prim, _mag_dir(getattr(args, "mag_dir", None)))
         print(f"点群: {len(ops.rotations)} 个操作 "
               f"(spglib symprec={args.symprec:g} Å"
-              + (", 磁性体系取余群(m' = ±m)" if nspin_npz > 1 else "") + ")")
+              + (", 磁性体系: 总谱用完整点群" if nspin_npz > 1
+                 and spin_sel == "total" else "") + ")")
         if nspin_npz > 1:
             # 磁性三维体系: 切片上的 δ(R) 没有意义 ⇒ 在**整个 3D 网格**上量
             with np.load(args.npz, allow_pickle=True) as _d:
@@ -1265,9 +1266,12 @@ def cmd_fs(args: argparse.Namespace) -> int:
             #   m' = +m)里对称化; 再与"保持该切片平面"的操作取交集 ——
             #   别的 kz 层的点混进来等于把不同平面平均。
             m_hat = _mag_dir(getattr(args, "mag_dir", None))
-            mag_ops = ops_preserving_magnetization(
-                crest_ops, b_prim, m_hat,
-                allow_sign_flip=(spin_sel == "total"))
+            if spin_sel == "total":
+                # 总谱: 完整点群(磁化方向在自旋和中不可见)
+                mag_ops = crest_ops
+            else:
+                # 自旋分辨: 保持磁化方向的严格子群
+                mag_ops = ops_preserving_magnetization(crest_ops, b_prim, m_hat)
             z_frac = float(np.asarray(slice_.k_frac)[0, 2])
             plane_ops = ops_preserving_plane(crest_ops, 2, z_frac)
             plane_set = {tuple(int(x) for x in np.asarray(r).ravel())
@@ -1277,9 +1281,11 @@ def cmd_fs(args: argparse.Namespace) -> int:
                     in plane_set]
             crest_ops = SymmetryOps(np.asarray(mag_ops.rotations)[keep],
                                     np.asarray(mag_ops.translations)[keep])
-            print("磁性体系      : 脊顶场只按**保持磁化方向(m' = +m)且保持该"
-                  "切片平面**的操作对称化(%d/%d 个)"
-                  % (len(keep), len(mag_ops.rotations)))
+            tag = ("完整点群" if spin_sel == "total"
+                   else "保持磁化方向(m'=+m)的严格子群")
+            print("磁性体系      : 脊顶场按**%s ∩ 保持该切片平面**的操作"
+                  "对称化(%d/%d 个)"
+                  % (tag, len(keep), len(mag_ops.rotations)))
     if args.symmetrize:
         # 脊顶场本身也要轨道平均: 嵌套体系(如体相 1T-TaS2)在嵌套向量处
         # 两条带在 E_F 附近交换 → 主峰跳到另一条 → E* 偏离 E_F → 等值线在那里
