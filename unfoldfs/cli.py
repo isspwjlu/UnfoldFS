@@ -1168,6 +1168,19 @@ def cmd_fs(args: argparse.Namespace) -> int:
     恒得 0。这里从逐带数据重建原始谱, 同时报出对称化后的值作对照。
     """
     slice_ = load_spectral_npz(args.npz, kz=args.kz)
+    # --ef: 覆盖 npz 里记录的 E_F(绝缘体时 SCF 把 E_F 放在带隙中央; 挪到
+    # VBM/CBM 附近才能看价带顶/导带底的等能面)。A(k,E) 的能量网格仍是
+    # npz 里的(围绕原 E_F 的窗口), 只要新 E_F 落在该窗口内即可。
+    if getattr(args, "ef", None) is not None:
+        new_ef = float(args.ef)
+        if not (slice_.e_grid.min() <= new_ef <= slice_.e_grid.max()):
+            raise ValueError(
+                "--ef %.4f 超出 A(k,E) 的能量网格 [%.3f, %.3f] —— 请用"
+                " `unfoldfs unfold --ef %.4f` 重新展开(能量窗以它为中心)"
+                % (new_ef, slice_.e_grid.min(), slice_.e_grid.max(), new_ef))
+        print(f"费米能        : 用 --ef {new_ef:.6f} eV 覆盖 npz 记录的 "
+              f"{slice_.e_f:.6f} eV")
+        slice_ = replace(slice_, e_f=new_ef)
     nspin_npz = _npz_nspin(args.npz)
     prim = read_poscar(args.prim)
     b_prim = reciprocal(prim.lattice)
@@ -1291,9 +1304,16 @@ def cmd_fs(args: argparse.Namespace) -> int:
         n_ok = int(finite.sum())
         print(f"脊顶场: {n_ok} / {crest.size} 个 k 通过"
               f"三道闸门")
-        print(f"主峰能量 E*: 闸门内 {n_ok} 点, |E*-E_F| 最大 "
-              f"{np.max(np.abs(crest[finite] - slice_.e_f)):.4f} eV "
-              f"(闸门上限 {args.max_shift:g} eV)")
+        # ⚠ 绝缘体(有带隙)时**所有** k 都过不了闸门 ⇒ crest[finite] 是空数组,
+        #   np.max 会抛 "zero-size array to reduction operation maximum"。
+        #   这里先判断有没有有限点, 让后面的 "没有取到任何费米面曲线" 诊断接管。
+        if finite.any():
+            print(f"主峰能量 E*: 闸门内 {n_ok} 点, |E*-E_F| 最大 "
+                  f"{np.max(np.abs(crest[finite] - slice_.e_f)):.4f} eV "
+                  f"(闸门上限 {args.max_shift:g} eV)")
+        else:
+            print("主峰能量 E*: 没有 k 通过闸门(带隙 / E_F 选在了无态的能量)"
+                  " ⇒ 没有费米面")
     if not curves:
 
         print("错误: 没有取到任何费米面"
@@ -1669,6 +1689,11 @@ def build_parser() -> argparse.ArgumentParser:
                       default="total",
                       help="自旋分辨: total = 总谱(默认); up/down = 只用该自旋"
                            "的态构造 A(k,E) 再提取脊顶(磁性算例才有)")
+    p_fs.add_argument("--ef", type=float, default=None,
+                      help="覆盖 npz 里记录的费米能 (eV)。SCF 把 E_F 放在带隙"
+                           "中央时(绝缘体), 可以用它把 E_F 挪到 VBM 稍下方/CBM "
+                           "稍上方, 看价带顶的空穴面或导带底的电子面; "
+                           "缺省用 npz 里的 E_F")
     p_fs.add_argument("--mode", choices=("crest", "spectral"), default="crest",
                       help="crest = 脊顶(真费米面, 默认); "
                            "spectral = A(k,E_F) 等值线(两壁, 非费米面)")
