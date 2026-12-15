@@ -27,6 +27,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+import sys
 from typing import List, Optional, Tuple
 
 import numpy as np
@@ -219,6 +220,16 @@ def _match_k(target: np.ndarray, source: np.ndarray,
         f"{float(dist[i].min()):.2e} > {tol:.0e}) —— k 点集合与计算结果不一致")
 
 
+def _match_distances(target: np.ndarray, source: np.ndarray,
+                     idx: np.ndarray) -> np.ndarray:
+    """``_match_k`` 给出的配对 (target[i] ↔ source[idx[i]]) 的周期距离。"""
+    t = np.mod(np.atleast_2d(np.asarray(target, dtype=float)), 1.0)
+    s = np.mod(np.atleast_2d(np.asarray(source, dtype=float)), 1.0)[idx]
+    d = np.abs(t - s)
+    d = np.minimum(d, 1.0 - d)
+    return np.linalg.norm(d, axis=1)
+
+
 def _band_slot_table(band, band_idx, n_k: int, nspin: int,
                      n_per_spin: int) -> np.ndarray:
     """(自旋, 该自旋内的带号) -> EIGENVAL 带轴下标 的映射表。
@@ -245,7 +256,9 @@ def _band_slot_table(band, band_idx, n_k: int, nspin: int,
 def _place_spin_weights(w, comp, w_best, completeness, slot_of, j, kp,
                          nspin_wc: int, n_per_spin: int,
                          n_band_use: int, band=None, band_idx=None,
-                         magnetic: bool = False) -> None:
+                         magnetic: bool = False,
+                         eig_tol: float = 1e-3,
+                         eig_rel_tol: float = 0.0) -> None:
     """把一个 (自旋, k) 的权重放进 EIGENVAL 的带轴槽位, 并核对特征值。
 
     * 共线磁性: WAVECAR 的第 s 个自旋分量的第 b 条带 -> EIGENVAL 的
@@ -253,18 +266,25 @@ def _place_spin_weights(w, comp, w_best, completeness, slot_of, j, kp,
     * 非共线磁性: WAVECAR 只有一个分量, 但它的 nbands 是**总数**, 前半是
       自旋 0、后半是自旋 1。
 
+    循环上界取 ``min(WAVECAR 带数, n_band_use)`` —— EIGENVAL 带数比 WAVECAR
+    少时(合成/截断文件允许 WAVECAR 带数更多)只处理 EIGENVAL 有的那些带;
+    非自旋时 WAVECAR 带数少于 EIGENVAL 仍由调用方的前置检查拦住。
+
     特征值核对: WAVECAR 头记录里带着该 k 的特征值, 必须与 EIGENVAL 对应
     槽位的能量一致 —— 这是"自旋分段方式理解错了"的唯一兜底, 不一致就报错
-    而不是静默算错。
+    而不是静默算错。``eig_tol`` 是绝对容差, ``eig_rel_tol`` 是相对容差
+    (按 max(1, |E_ref|) 计): 默认 1e-3 eV / 0; 只有晶格不自洽(匹配到的 k
+    与真实计算的 k 有偏差)时调用方才放宽 ``eig_rel_tol``。
     """
     nb_wc = w.shape[1]
+    nb_use = min(int(nb_wc), int(n_band_use))
     if nspin_wc > 1:
         spin = int(kp.spin)
         if spin >= slot_of.shape[1]:
             raise ValueError(
                 "WAVECAR 的自旋分量 %d 超出 EIGENVAL 的 %d 个分量 —— "
                 "两个文件不自洽" % (spin, slot_of.shape[1]))
-        for b in range(nb_wc):
+        for b in range(nb_use):
             if b >= n_per_spin:
                 raise ValueError(
                     "WAVECAR 自旋分量 %d 有 %d 条带, 超过每自旋的 %d 条 —— "
@@ -277,7 +297,7 @@ def _place_spin_weights(w, comp, w_best, completeness, slot_of, j, kp,
             w_best[j, :, slot] = w[:, b]
             completeness[j, slot] = comp[b]
     else:
-        for b in range(nb_wc):
+        for b in range(nb_use):
             if b < n_per_spin:
                 spin, bb = 0, b
             else:
@@ -299,7 +319,7 @@ def _place_spin_weights(w, comp, w_best, completeness, slot_of, j, kp,
     #   一旦理解错就会把自旋错配 —— 这正是特征值核对要抓的。
     eig = getattr(kp, "energies", None)
     if eig is not None and band is not None and band_idx is not None and magnetic:
-        for b in range(nb_wc):
+        for b in range(nb_use):
             if b < n_per_spin:
                 spin, bb = (int(kp.spin), b) if nspin_wc > 1 else (0, b)
             else:
@@ -313,10 +333,9 @@ def _place_spin_weights(w, comp, w_best, completeness, slot_of, j, kp,
             if not np.isfinite(ref):
                 continue
             d = abs(float(eig[b]) - float(ref))
-            # ⚠ 容差: 参考胞与超胞不自洽时(vaspkit 口径), 匹配到的 k 与
-            #   实际算的 k 有百分之几的偏差 ⇒ 特征值差可达 ~1e-2 eV。
-            #   1e-3 eV 的门槛在这种情形下会误报。
-            if d > max(1e-3, 5e-2 * max(1.0, abs(ref))):
+            tol = max(float(eig_tol),
+                      float(eig_rel_tol) * max(1.0, abs(ref)))
+            if d > tol:
                 raise ValueError(
                     "WAVECAR 与 EIGENVAL 的带对不上: k=%d 自旋=%d 带=%d 处 "
                     "WAVECAR 特征值 %.6f eV, EIGENVAL %.6f eV (差 %.2e eV) —— "
@@ -433,7 +452,8 @@ def unfold_supercell_plane_waves(band: BandData, wavecar_path: str, tr: Transfor
                                   b_super: np.ndarray, k_super_list: np.ndarray,
                                   strict_dominance: bool = False,
                                   min_dominance: float = MIN_DOMINANCE,
-                                  k_tol: float = _K_TOL
+                                  k_tol: float = _K_TOL,
+                                  eig_tol: float = 1e-3
                                   ) -> UnfoldedResult:
     """平面波路线: 严格谱权重 w(k') = Σ_g |C(g + k' - K)|²。
 
@@ -500,6 +520,17 @@ def unfold_supercell_plane_waves(band: BandData, wavecar_path: str, tr: Transfor
         n_band_use = min(header.nbands, n_band_eig)
     if nspin_eig > 1:
         n_band_use = n_band_eig
+    # 特征值交叉核对容差: 公度算例 1e-3 eV; k 点匹配被放宽(k_tol 高于精确
+    # 匹配的默认值)说明参考胞与超胞不自洽 ⇒ 匹配到的 k 与真实计算的 k 有
+    # 偏差, 特征值差可达 ~1e-2 eV ⇒ 才放宽到 5%·max(1,|E_ref|) 并告警。
+    _relax_eig = float(k_tol) > float(_K_TOL)
+    _eig_rel_tol = 5e-2 if _relax_eig else 0.0
+    if _relax_eig:
+        print(
+            "警告: k 点匹配容差放宽到 %.0e ⇒ WAVECAR/EIGENVAL 特征值交叉核对"
+            "容差已放宽到 max(%.0e eV, 5%%·max(1 eV, |E_ref|))"
+            "(|E_ref|=10 eV 时约 0.5 eV) —— 自旋/带序错配的兜底在此口径下变弱"
+            % (float(k_tol), float(eig_tol)), file=sys.stderr)
     # 每个 k 的带槽映射: (自旋, 该自旋内的带号) -> EIGENVAL 带轴下标。
     # EIGENVAL 与 WAVECAR 的自旋分段方式不同(EIGENVAL 每个 k 块内分段,
     # WAVECAR 全局按自旋分量排), 直接展平会错位 ⇒ 用显式映射表。
@@ -515,8 +546,20 @@ def unfold_supercell_plane_waves(band: BandData, wavecar_path: str, tr: Transfor
     # (如 vaspkit 的 Γ 出现 6 次)在两边都是重复点: 逐个 argmin 会让它们全部
     # 塌缩到第一个同值点, 其余重复槽永远没有 matched。一一分配按出现顺序
     # 配对, 同时保留单射保护(源多于目标时多出的源不会被用到)。
-    wc_to_j = _match_k(wavecar_k_list(wavecar_path, header), k_list,
-                       tol=k_tol)
+    wc_k = wavecar_k_list(wavecar_path, header)
+    wc_to_j = _match_k(wc_k, k_list, tol=k_tol)
+    # 匹配距离告警: 容差放宽后, 偏差 > 1e-2 的配对要显式报出来(否则
+    # 源点缺失会被静默配到远处的邻居)。
+    _d_eig = _match_distances(k_list, band.kpoints, band_idx)
+    _d_wc = _match_distances(wc_k, k_list, wc_to_j)
+    _dmax = max(float(np.max(_d_eig)) if _d_eig.size else 0.0,
+                float(np.max(_d_wc)) if _d_wc.size else 0.0)
+    _nfar = int((_d_eig > 1e-2).sum() + (_d_wc > 1e-2).sum())
+    if _dmax > 1e-2:
+        print(
+            "警告: k 点匹配的最大偏差 %.3e (> 1e-2; %d 个配对 > 1e-2, "
+            "k_tol=%.0e) —— k 点集合只是'近似'一致, 请核对参考胞与超胞"
+            % (_dmax, _nfar, float(k_tol)), file=sys.stderr)
     for kp in iter_wavecar_kpoints(wavecar_path, header):
         if kp.index >= n_k:
             break
@@ -540,7 +583,8 @@ def unfold_supercell_plane_waves(band: BandData, wavecar_path: str, tr: Transfor
         _place_spin_weights(w, comp, w_best, completeness, slot_of, j, kp,
                             nspin_wc, n_per_spin, n_band_use,
                             band=band, band_idx=band_idx,
-                            magnetic=(nspin_eig > 1 or nspin_wc > 1))
+                            magnetic=(nspin_eig > 1 or nspin_wc > 1),
+                            eig_tol=eig_tol, eig_rel_tol=_eig_rel_tol)
         n_matched += 1
     if nspin_wc == 1 and n_matched != n_k:
         raise ValueError("WAVECAR 匹配到 %d 个 k 点, 期望 %d" % (n_matched, n_k))

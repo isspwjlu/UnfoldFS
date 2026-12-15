@@ -490,3 +490,36 @@ def test_bilinear_uses_the_mp_grid_origin():
                      fx[0]) == pytest.approx(1.5)
     # 周期边界: 0.0 在 fx[3] 与 fx[0] 之间 ⇒ (3+0)/2
     assert _bilinear(field, fx, fx, 0.0, fx[0]) == pytest.approx(1.5)
+
+
+# ------------------------------------------- B3: kz≠0 切片只用在平面内保持的操作
+
+def test_dispersion_with_kz_excludes_operations_that_leave_the_slice_plane():
+    """kz=0 的切片上, 把 x 与 z 互换的操作不保持该平面 ⇒ 不能参与 δ(R)。
+
+    否则会把 kz=0 与 kz≠0 两层混在一起比较：场 f(x,y)=x 在面内旋转下
+    协变, 但被 x↔z 操作映到 x'=0 后 δ 变成 1。
+    """
+    n = 20
+    fx = _grid(n)
+    field = np.repeat(np.arange(n, dtype=float)[:, None], n, axis=1)
+    swap_xz = np.array([[0, 0, 1], [0, 1, 0], [1, 0, 0]])
+    ops = _ops([np.eye(3, dtype=int), swap_xz])
+    d_bad, _ = dispersion(field, ops, np.eye(3), fx=fx, fy=fx)
+    d_good, _ = dispersion(field, ops, np.eye(3), fx=fx, fy=fx, kz=0.0)
+    assert d_bad > 0.5          # 旧口径: 两个操作都算 ⇒ 混层
+    assert d_good == pytest.approx(0.0, abs=1e-12)
+
+
+def test_symmetrize_field_with_kz_ignores_operations_that_leave_the_plane():
+    """symmetrize_field(kz=...) 同理: 不保持该平面的操作不参与轨道平均。"""
+    from unfoldfs.fs import symmetrize_field
+    n = 12
+    fx = _grid(n)
+    field = np.repeat(np.arange(n, dtype=float)[:, None], n, axis=1)
+    swap_xz = np.array([[0, 0, 1], [0, 1, 0], [1, 0, 0]])
+    ops = _ops([np.eye(3, dtype=int), swap_xz])
+    out_kz = symmetrize_field(field, fx, fx, ops, kz=0.0)
+    assert np.array_equal(out_kz, field)
+    # 不给 kz 的旧口径会把 (i,j) 与 (0,j) 平均 ⇒ 改变场
+    assert not np.array_equal(symmetrize_field(field, fx, fx, ops), field)

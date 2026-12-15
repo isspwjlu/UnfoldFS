@@ -360,3 +360,104 @@ def test_unfold_supercell_plane_waves_rejects_a_wavecar_k_outside_the_list(tmp_p
                                     np.random.default_rng(5))
     with pytest.raises(ValueError, match="找不到"):
         _unfold_pw(fx, wavecar=path)
+
+
+# ---------------------------------------------------- B5: WAVECAR 带数 > EIGENVAL
+
+def test_unfold_accepts_a_wavecar_with_more_bands_than_eigenval(tmp_path):
+    """EIGENVAL 40 带 / WAVECAR 48 带的合成文件不再崩(只处理 EIGENVAL 有的带)。"""
+    from dataclasses import replace
+    fx = _fixture()
+    base = fx["band"]
+    n_keep = 40
+    band = replace(
+        base,
+        energies=base.energies[:, :n_keep],
+        occupations=base.occupations[:, :n_keep],
+        band_spin=(None if getattr(base, "band_spin", None) is None
+                   else base.band_spin[:, :n_keep]),
+        band_index_in_spin=(None if getattr(base, "band_index_in_spin", None)
+                            is None else base.band_index_in_spin[:, :n_keep]),
+    )
+    wavecar = str(tmp_path / "WAVECAR")
+    synthetic_wavecar_for_supercell(
+        wavecar, fx["sc"].lattice, _ENCUT, base.kpoints, fx["m_eff"],
+        np.arange(48) % 9, np.random.default_rng(5))
+    res = unfold_supercell_plane_waves(
+        band, wavecar, fx["tr"], fx["m_eff"], fx["a_prim"], fx["prim_cart"],
+        fx["b_prim"], fx["b_super"], base.kpoints)
+    assert res.energies.shape[0] == base.kpoints.shape[0]
+    assert res.energies.shape[2] <= n_keep
+
+
+# ------------------------------------------- B6: 特征值容差按 mismatch 放宽
+
+def _noncollinear_magnetic_case(tmp_path, eig_shift=0.01):
+    """2×1×1 的非共线磁性最小算例(4 条总带 = 每自旋 2 条)。"""
+    m = np.diag([2.0, 1.0, 1.0])
+    tr = Transform(m, np.linalg.inv(m))
+    a_prim = np.diag([3.0, 4.0, 5.0])
+    cell = tr.m_eff @ a_prim
+    k = np.array([[0.0, 0.0, 0.0]])
+    energies = np.array([[-5.0, -4.0, -3.0, -2.0]]) + eig_shift
+    band = BandData(
+        kpoints=k, energies=energies, occupations=np.ones((1, 4)),
+        efermi=float("nan"), nspin=2,
+        band_spin=np.array([[0, 0, 1, 1]]),
+        band_index_in_spin=np.array([[0, 1, 0, 1]]))
+    wavecar = str(tmp_path / "WAVECAR")
+    synthetic_wavecar_for_supercell(
+        wavecar, cell, _ENCUT, k, tr.m_eff, np.arange(4) % 2,
+        np.random.default_rng(11))
+    return tr, a_prim, k, band, wavecar
+
+
+def _unfold_magnetic_case(tr, a_prim, k, band, wavecar, **kwargs):
+    return unfold_supercell_plane_waves(
+        band, wavecar, tr, tr.m_eff, a_prim, np.zeros((1, 3)),
+        reciprocal(a_prim), reciprocal(tr.m_eff @ a_prim), k, **kwargs)
+
+
+def test_eigenvalue_cross_check_keeps_the_strict_tolerance_by_default(tmp_path):
+    """公度算例(默认 k_tol)特征值差 0.01 eV > 1e-3 ⇒ 必须报错。"""
+    tr, a_prim, k, band, wavecar = _noncollinear_magnetic_case(
+        tmp_path, eig_shift=0.01)
+    with pytest.raises(ValueError, match="带对不上"):
+        _unfold_magnetic_case(tr, a_prim, k, band, wavecar)
+
+
+def test_eigenvalue_tolerance_is_relaxed_only_with_a_loose_k_tolerance(
+        tmp_path, capsys):
+    """k_tol 放宽(晶格不自洽)时才放宽特征值容差, 并打印明确告警。"""
+    tr, a_prim, k, band, wavecar = _noncollinear_magnetic_case(
+        tmp_path, eig_shift=0.01)
+    res = _unfold_magnetic_case(tr, a_prim, k, band, wavecar, k_tol=2e-2)
+    err = capsys.readouterr().err
+    assert "容差已放宽" in err
+    assert res.energies.shape[0] == 1
+    # 无 mismatch(特征值一致)时默认严格口径照常通过
+    tr0, a0, k0, band0, wc0 = _noncollinear_magnetic_case(
+        tmp_path, eig_shift=0.0)
+    res0 = _unfold_magnetic_case(tr0, a0, k0, band0, wc0)
+    assert res0.energies.shape[0] == 1
+
+
+# ------------------------------------------- B7: k 匹配距离 > 1e-2 要告警
+
+def test_unfold_warns_when_matched_k_points_deviate_more_than_1e_2(
+        tmp_path, capsys):
+    """k 容差放宽后匹配到的点偏差 0.012 (>1e-2) ⇒ 必须显式告警。"""
+    fx = _fixture()
+    wavecar = _write_fixture_wavecar(tmp_path, fx)
+    k_shift = fx["band"].kpoints + np.array([0.012, 0.0, 0.0])
+    res = unfold_supercell_plane_waves(
+        fx["band"], wavecar, fx["tr"], fx["m_eff"], fx["a_prim"],
+        fx["prim_cart"], fx["b_prim"], fx["b_super"], k_shift, k_tol=2e-2)
+    err = capsys.readouterr().err
+    assert "最大偏差" in err
+    assert res.energies.shape[0] == k_shift.shape[0]
+    # 默认紧容差下同一偏移报"找不到" (不会静默配到 0.012 远处)
+    with pytest.raises(ValueError, match="找不到"):
+        unfold_supercell_plane_waves(
+            fx["band"], wavecar, fx["tr"], fx["m_eff"], fx["a_prim"],
+            fx["prim_cart"], fx["b_prim"], fx["b_super"], k_shift)

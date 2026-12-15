@@ -25,7 +25,7 @@ from typing import List, Optional, Sequence, Tuple
 
 import numpy as np
 
-from .geometry import SymmetryOps
+from .geometry import SymmetryOps, ops_preserving_plane
 
 __all__ = [
     "SpectralSlice",
@@ -449,7 +449,8 @@ def spectral_at_ef_from_bands(band_e: np.ndarray, band_w: np.ndarray,
 
 
 def symmetrize_field(field: np.ndarray, fx: np.ndarray, fy: np.ndarray,
-                     ops: SymmetryOps, tol: float = 1e-6) -> np.ndarray:
+                     ops: SymmetryOps, tol: float = 1e-6,
+                     *, kz: Optional[float] = None) -> np.ndarray:
     """按点群轨道平均一个二维场(NaN-safe)。
 
     ⚠ **为什么脊顶场 E*(k) 也要轨道平均**: 不只是权重。嵌套体系(如体相
@@ -462,7 +463,13 @@ def symmetrize_field(field: np.ndarray, fx: np.ndarray, fy: np.ndarray,
        写成 0 会把"这里没有峰"当成"峰在 E=0", 随后被闸门整片删掉。
 
     只有把网格**映到自身**的操作才参与(否则轨道不是群轨道, 平均后也不再协变)。
+
+    ``kz`` 给出切片的 kz(分数坐标)时, 先与"保持该切片平面"的操作取交集
+    (``ops_preserving_plane``): kz≠0 时只有把该层映到自身的操作才算数,
+    否则 kz=+z 与 −z 两层会被混在一起平均。
     """
+    if kz is not None:
+        ops = ops_preserving_plane(ops, 2, float(kz))
     field = np.asarray(field, dtype=float)
     n1, n2 = field.shape
     fx = np.asarray(fx, dtype=float)
@@ -532,7 +539,8 @@ def _sample_periodic_bilinear(field: np.ndarray, fx: np.ndarray, fy: np.ndarray,
 
 def dispersion(field: np.ndarray, ops: SymmetryOps,
                b_prim: np.ndarray, *, fx: Optional[np.ndarray] = None,
-               fy: Optional[np.ndarray] = None) -> Tuple[float, float]:
+               fy: Optional[np.ndarray] = None,
+               kz: Optional[float] = None) -> Tuple[float, float]:
     """A(k,E_F) 在点群各操作下的相对离散度 δ(R) —— (最大值, 平均值)。
 
     δ(R) = max_k |A(k,E_F) − A(Rk,E_F)| / max_k A(k,E_F)
@@ -547,9 +555,14 @@ def dispersion(field: np.ndarray, ops: SymmetryOps,
     ⚠ 像点用**周期双线性**取样, 不按最近邻四舍五入: 把 k 映到网格点之间的
       操作(网格不被该操作保持, 例如粗网格上的 C3)上, 最近邻会静默取错值。
       Gamma 网格与 MP 网格都通过 ``fx``/``fy`` 给出(缺省 = Gamma)。
+    ``kz`` 给出切片的 kz(分数坐标)时, 只对**保持该切片平面**的操作求 δ(R)
+    (``ops_preserving_plane``): kz≠0 时别的层的点不参与, 否则把不同平面
+    混在一起量 δ(R) 没有意义。
 
     ``b_prim`` 保留在签名里(旧 API), 不参与计算。
     """
+    if kz is not None:
+        ops = ops_preserving_plane(ops, 2, float(kz))
     field = np.asarray(field, dtype=float)
     n1, n2 = field.shape
     if fx is None:
