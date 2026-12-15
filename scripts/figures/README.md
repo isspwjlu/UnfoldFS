@@ -202,8 +202,11 @@ python plot_fs_3d_bz.py --prim PRIMCELL.vasp --npz "A(k,E).npz"     --spins "0,1
 
 ⚠ 上表是**轨道投影稿**(`paper_orbital_old/`)的图号。平面波稿
 (`paper_pw/main.tex`, 6 图)用 `make_paper_figures_pw.sh`, 图号不同:
-`fig2_covariance`=图 1、`fig1_bands`=图 2、`fig4_verify`=图 3、
-`fig5_ridge`=图 4、`fig6_velocity`=图 5、`fig7_cdw39`=图 6。
+英文版（`make_paper_figures_pw.sh`）：`fig5_ridge`=图 1、`fig1_bands`=图 2、
+`fig4_verify`=图 3、`fig6_velocity`=图 4、`fig2_covariance`=图 5、`fig7_cdw39`=图 6。
+中文版（`make_paper_figures_pw_zh.sh`，图号不同）：`fig1_bands`=图 1、
+`fig4_verify`=图 2、`fig2_covariance`=图 3、`fig5_ridge`=图 4、`fig6_velocity`=图 5、
+`fig7_cdw39`=图 6。
 
 ```bash
 DATA=/path/to/data OUT=/path/to/paper_orbital_old/figs bash scripts/figures/make_paper_figures.sh
@@ -235,8 +238,9 @@ bash scripts/cdw/setup_cdw_tas2.sh
 
 # 3. 算完后反折叠(服务器):  bash <run_dir>/unfold.sh
 #    => unfolded_band.dat
-#    ⚠ 两个坑: (a) 原子对应要用**未畸变**的 POSCAR(--supercell .../sc_sqrt3.vasp),
-#      畸变 POSCAR 匹配不上; (b) 要 --unfold-mode full --weight-scale linear,
+#    ⚠ 两个坑: (a) 超胞 POSCAR 用**未畸变**的 (--supercell .../sc_sqrt3.vasp)
+#      —— 平面波路线不需要原子对应, 但畸变 POSCAR 与 TRANSMAT 的晶格不自洽;
+#      (b) 要 --unfold-mode full --weight-scale linear,
 #      且未畸变的那份也要用**同一个包**重跑(pkg_r10 没有 --unfold-mode, 用 pkg_r18)
 
 # 4. 出图(本地)
@@ -252,11 +256,11 @@ python scripts/figures/paper_fig_cdw.py --ef <E_F>     --pristine tas2_full_scsq
 ```bash
 # 1. 建反折叠要用的三个文件(原胞 / TRANSMAT / 未畸变超胞)
 python scripts/cdw/build_bulk_cdw_prim.py --cdw-poscar <39 原子 POSCAR>     --out-dir <dir>
-# 2. 服务器跑 VASP: 要 **LORBIT=12**(11 不写相位 ⇒ 展开时没有复投影块),
-#    ISYM=0, 180 带, GGA+rev-vdW-DF2, 原胞基的 Γ-M-K-Γ | Γ-A-L-H-A 路径
+# 2. 服务器跑 VASP: **LWAVE = .TRUE.** 并保留 WAVECAR(平面波路线; 不需要
+#    PROCAR/LORBIT), ISYM=0, 180 带, GGA+rev-vdW-DF2, 原胞基的 Γ-M-K-Γ | Γ-A-L-H-A 路径
 # 3. 反折叠: --supercell <未畸变的超胞> --unfold-mode full --weight-scale linear
-#    ⚠ CDW 态的单-G 主导度只有 0.486 < 0.5 ⇒ 工具的"展开可信度"自检会报错;
-#      那是物理(CDW 态不是原胞平移的本征态), 要放宽 MIN_DOMINANCE 才能出图。
+#    ⚠ CDW 态的单-G 主导度只有 0.4122 < 0.5 ⇒ 工具的"展开可信度"自检会报错;
+#      那是物理(CDW 态不是原胞平移的本征态), 要用 --min-dominance 0.35 放宽才能出图。
 # 4. 出图: **单栏**! --width 3.4
 python scripts/figures/paper_fig_cdw.py --ef <E_F> --dat <unfolded_band.dat>     --width 3.4 --height 5.6 --labels "$\Gamma$:0,M:...,K:..."     --out paper/figs/fig6_cdw.pdf
 ```

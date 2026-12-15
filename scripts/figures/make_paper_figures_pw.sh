@@ -8,12 +8,12 @@
 #   DATA   = 平面波路线的 TaS2/NbSe2 算例(默认 F:/tmp/tas2_pw500, @500)
 #   DEFECT = 缺陷超胞的本地数据(仓库 .fsdata/); 服务器端见 make_defect_pw.sh
 #
-# 图的清单(与 paper_pw/main.tex 的图号对应 —— 最终 6 图):
-#   fig2_covariance 图 1  协变性: A(k,E_F)(单面板; 逐操作 δ(R) 在 Table III)
+# 图的清单(与 paper_pw/main.tex 的图号对应 —— 最终 6 图; 核实自 main.aux 的 \newlabel):
+#   fig5_ridge      图 1  脊顶 vs 等值线
 #   fig1_bands      图 2  展开能带(原胞 + 两个超胞, 折叠图像)
 #   fig4_verify     图 3  验证: TaS2/NbSe2 各三个面板(背景场 + 费米面)
-#   fig5_ridge      图 4  脊顶 vs 等值线
-#   fig6_velocity   图 5  费米速度
+#   fig6_velocity   图 4  费米速度
+#   fig2_covariance 图 5  协变性: A(k,E_F)(单面板; 逐操作 δ(R) 在 Table III)
 #   fig7_cdw39      图 6  CDW 态的展开谱
 # (缺陷超胞图已从论文移除; 脚本 paper_fig_defect.py 仍在。)
 set -e
@@ -45,14 +45,14 @@ python "$HERE/paper_fig_bands.py" --ef -1.501418 \
   --out "$OUT/fig1_bands.pdf" --png "$OUT/fig1_bands.png" \
   --e-min -4.2 --e-max 1.0 --sigma 0.05 --color-by folded --height 3.9
 
-# --------------------------------------------------------------- 图 1 协变性
+# --------------------------------------------------------------- 图 5 协变性
 python "$HERE/paper_fig_pw_covariance.py" \
   --npz tas2_fs96_sc3x1x1_pw.npz --prim PRIMCELL.vasp \
   --supercell "$HERE/../../.fsdata/TaS2_sc3x1x1_POSCAR" \
   --direct-npz tas2_fs96_prim_pwref.npz --panels a --height 2.6 \
   --out "$OUT/fig2_covariance.pdf" --png "$OUT/fig2_covariance.png"
 
-# --------------------------------------------------------------- 图 2 验证协议
+# --------------------------------------------------------------- 图 3 验证协议
 python "$HERE/paper_fig_fs_field.py" \
   --tas2-prim PRIMCELL.vasp \
   --tas2-npz tas2_fs96_prim_pwref.npz,tas2_fs96_sc3x1x1_pw.npz,tas2_fs96_scsqrt3_pw.npz \
@@ -60,17 +60,17 @@ python "$HERE/paper_fig_fs_field.py" \
   --nbse2-npz nbse2/nbse2_fs96_prim_pwref.npz,nbse2/nbse2_fs96_sc3x1x1_pw.npz,nbse2/nbse2_fs96_scsqrt3_pw.npz \
   --out "$OUT/fig4_verify.pdf" --png "$OUT/fig4_verify.png"
 
-# --------------------------------------------------------------- 图 4 脊顶
+# --------------------------------------------------------------- 图 1 脊顶
 python "$HERE/paper_fig_ridge.py" --npz nbse2/nbse2_fs96_prim_pwref.npz \
   --prim NbSe2_prim.vasp \
   --out "$OUT/fig5_ridge.pdf" --png "$OUT/fig5_ridge.png" --height 3.9
 
-# --------------------------------------------------------------- 图 7 费米速度
+# --------------------------------------------------------------- 图 4 费米速度
 python "$HERE/paper_fig_vf.py" --npz-prim nbse2/nbse2_fs96_prim_pwref.npz \
   --npz-unf nbse2/nbse2_fs96_sc3x1x1_pw.npz \
   --out "$OUT/fig6_velocity.pdf" --png "$OUT/fig6_velocity.png" --height 3.9
 
-# --------------------------------------------------------------- 图 5 CDW 展开谱
+# --------------------------------------------------------------- 图 6 CDW 展开谱
 python "$HERE/paper_fig_cdw.py" --ef 5.389338 \
   --assign tas2_cdw39_pw.dat --full tas2_cdw39_pw_full.dat \
   --width 3.4 --height 2.4 --sigma 0.06 --e-min -3.0 --e-max 1.5 \

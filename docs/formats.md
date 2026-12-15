@@ -23,7 +23,7 @@
 |---|---|---|
 | `FS.cube` | VESTA / XCrySDen / VMD | Gaussian cube：假晶格 = 倒格矢，体数据 = A(k, E_F) |
 | `FS.bxsf` | XCrySDen / FermiSurfer | 逐带能量网格（**只支持 Γ 网格**，见 §3） |
-| `band.N` | FermiSurfer | FermiSurfer 的 `.frmsf` 逐带文件（能量**相对 E_F**，见 §4） |
+| `band.N` | FermiSurfer | FermiSurfer 的 `.frmsf` 逐带文件（能量**相对 E_F**，见 §4）；内容是 `.frmsf` 但文件名是 `band.N` ⇒ 需重命名为 `*.frmsf` 再打开（FermiSurfer 按扩展名分派） |
 | `A(k,E).npz` | 自用/二次分析 | 完整谱函数体数据 + 元信息 |
 
 > **原计划的 `FS.grd` 已删除**（2026-11-18）。它**没有任何标准读取器**：
@@ -215,8 +215,9 @@ XCrySDen 侧的 BXSF 读取器同样假定 Γ（其源码不在本机，无法�
 
 **重要修正**：简报设想的“逐带 (kx, ky, kz, E) 文本文件”**在 FermiSurfer
 2.2.1 里没有读取器** —— 该版本只支持 `.frmsf` 与 `.bxsf` 两种输入。
-因此 `band.N` 按源码写成 `.frmsf` 格式（每文件一条带），FermiSurfer 可直接
-打开。
+因此 `band.N` 按源码写成 `.frmsf` 格式（每文件一条带）。⚠ 文件名是
+`band.{n+1}`（无 `.frmsf` 扩展名），而 FermiSurfer 按**扩展名**分派
+（`src/fermisurfer.cpp`）⇒ 打开前需把文件重命名/复制为 `*.frmsf`。
 
 **布局**（`read_file()` 的读取顺序）：
 
@@ -245,7 +246,7 @@ XCrySDen 侧的 BXSF 读取器同样假定 Γ（其源码不在本机，无法�
   `frmsf.in` 也写 `fermienergy 0.0`。
   ⇒ 写绝对能量 + FermiSurfer 默认 `EF = 0` ⇒ 打开画不出费米面（**静默
   失败**：文件能打开、不报错，画出来的东西不是费米面）。
-  ⇒ 本模块写 `E − E_F`，用户**直接打开即可**，不需要另配 `fermienergy`。
+  ⇒ 本模块写 `E − E_F`，重命名为 `.frmsf` 后**直接打开即可**，不需要另配 `fermienergy`。
   （与 §3 的 `FS.bxsf` 不同：BXSF 的 INFO 块里带着 E_F，FermiSurfer 的
   `read_bxsf` 自己会 `eig -= EF`，所以 BXSF 写绝对值。）
 * **矩阵元**：FermiSurfer 在能量之后还会读 3 个轴的矩阵元（用于费米速度
@@ -287,6 +288,7 @@ BXSF / FermiSurfer 的网格是**规则**的，无法留空，故按下面规则
 | `e_units` | `"eV"` |
 | `route` / `run_dir` / `k_grid` / `k_grid_type` / `n_k` / `symmetrized` / `symprec` | **来源元数据**（自描述）：路线（恒为 `plane_wave`）、算例目录、原胞 k 网格、网格类型、超胞 k 点数、`A` 是否已对称化、对称化所用的 spglib 容差 |
 | `encut_ev` / `wavecar_nbands` | 仅平面波路线：WAVECAR 头记录的 ENCUT 与 NBANDS |
+| `A_spin0` / `A_spin1` / `nspin` | 仅磁性算例：每个自旋分量**单独**合并得到的谱函数（自旋 0 / 自旋 1），以及自旋数（2） |
 
 ⚠ **`band_w` 是"多源求和"之后的结果**（修复轮 8）：同一个原胞网格点若被多个
 超胞 k 覆盖（超胞 k 列表覆盖整个原胞第一布里渊区时才会发生），它们的带按
@@ -343,6 +345,7 @@ A_sym(i, E) = mean_{j ∈ 轨道(i)} A(j, E)
 | `A(k,E).npz` 的 `band_e` / `band_w` / `valid` | **原始**（逐带数据不做对称化，见下） | 原始 |
 | `FS.bxsf` / `band.N`（逐带能量） | **原始** | 原始 |
 | `unfoldfs band` 的 `WEIGHT.grd` | 路径上**对称相关**的点的权重按轨道平均 | 原始 |
+| `unfoldfs band` 的 `ENERGY_UP/DW.grd` / `WEIGHT_UP/DW.grd`（磁性） | 能量原始；权重按**保持磁化方向**的严格子群轨道平均（§15.9） | 原始 |
 
 ⚠ **两个必须知道的限制**（`docs/algorithms.md §15.7.3` / `§15.8.4`）：
 
@@ -515,6 +518,10 @@ spglib 2.0.2），VASP `vasp.6.6.0 06Mar2026`。3x1x1 MoS2 超胞（9 原子，
 
 ## 12. 端到端实跑披露（2026-11-18 修复轮）：ZVAL / E_F 自检 / `--grid`
 
+> ⚠ **本节（§12）的实测与 CLI 输出记录属于已移除的轨道投影路线时期**
+> （含"相位约定/副本平均"字样），保留作历史记录；现行平面波路线的对应
+> 结论见 `docs/algorithms.md` §14b / §17。
+
 > 章节号 12 是为了给并行的 `fsout` 修复轮留出 §11（避免合并冲突）。
 
 ### 12.1 ⚠️ 上一轮（§10）的实跑用的是**半核势** —— 物理基线未验证
@@ -561,7 +568,7 @@ select_fermi_energy(auto) = -1.440480    <-- = VBM + delta(0.05)
 
 > ⚠ 上面这段是 **Python 层的检查**(直接调 `fsout.band_edges` /
 > `fsout.select_fermi_energy` 打的), **不是 CLI 的输出** ——
-> `unfoldfs unfold` 打印的是 `相位约定 / VBM / CBM / E_F / 已写出` 那几行。
+> `unfoldfs unfold` 打印的是 `权重定义 / VBM / CBM / E_F / 已写出` 那几行。
 > `is_metal(...)` 是 `fsout` 的**公开 API**(保留给二次分析), 生产路径走的是
 > `has_fermi_crossing`（Ruling 20/27）, CLI 从不调用 `is_metal`。
 > `docs/algorithms.md §12.4` 里那一行同理。
@@ -667,7 +674,7 @@ Reciprocal lattice
 
 ```
 （**Python 层检查**的转录, **不是 CLI 的输出** —— CLI 打印的是
-"相位约定 / VBM / CBM / E_F / 已写出" 那几行）
+"权重定义 / VBM / CBM / E_F / 已写出" 那几行）
 EIGENVAL 头 : 234      4    129      <-- NELECT=234 (9x14+18x6), NKPT=4, NBANDS=129
 占据带数 = 117            CLI 的估计也是 117 => 正好相等
 VBM = -1.510947  CBM = 0.102175  gap = 1.613122 eV
@@ -740,6 +747,21 @@ A(k,E_F) 峰值 / 全局峰值 = 0.134
 | `unfolded_band.dat` | 长表：路径距离 / E(eV) / 权重 / 带号 | 自用（二次分析） |
 | `unfolded_band.png` | matplotlib 画的加权能带图（x 轴 = `k-path (2π/Å)`；**顶部一条横向 colorbar：左 Low 右 High、jet 配色、无数值刻度，颜色 = 归一化后的谱权重**；高对称点标签在色条**上方**；图上标出 E_F 的**数值**；图注给出**画出来的**能量窗口 `E_plot`） | 自用（没有 MATLAB 时） |
 
+**磁性体系（`nspin = 2`）额外写出 4 个自旋分辨的 `.grd`**：
+
+| 文件 | 内容 |
+|---|---|
+| `ENERGY_UP.grd` / `ENERGY_DW.grd` | (n_band_spin, n_k) 该自旋的展开带能量（eV，**绝对值**；`UP` = 自旋 0，`DW` = 自旋 1） |
+| `WEIGHT_UP.grd` / `WEIGHT_DW.grd` | (n_band_spin, n_k) 该自旋的权重 |
+
+* 四个文件与 `ENERGY.grd` / `WEIGHT.grd` 同格式（§13.2 的 14 列定宽矩阵、
+  行 = 该自旋的带、列 = 路径点）；两个自旋的带数可以不同 ⇒ 行数各自独立。
+* `MOMENTUM.grd` / `KLABELS` 两个自旋共用；`ENERGY.grd` / `WEIGHT.grd` 是
+  **总谱**，`unfolded_band.dat` 与 `unfolded_band.png` 也画总谱。
+* 默认对称化开启时：总谱的权重按**原胞完整点群**做轨道平均，自旋分辨的权重
+  按**保持磁化方向的严格子群**（磁矩是赝矢量，`m' = det(R)·R·m = +m`）平均
+  （`docs/algorithms.md` §15.9）。
+
 **两种画法**（`--plot-style`）：
 
 | `--plot-style` | 画法 | 布局 |
@@ -767,6 +789,9 @@ ENERGY.grd / MOMENTUM.grd / WEIGHT.grd  ——  都是 (n_band, n_k) 的矩阵
 * `ENERGY.grd[i][j]` = 第 i 条带在第 j 个路径点上的能量（eV，**绝对值**）
 * `MOMENTUM.grd[i][j]` = 第 j 个路径点的累计距离（**每一行都是同一条序列**）
 * `WEIGHT.grd[i][j]` = 第 i 条带在第 j 个路径点上的权重
+* 磁性体系的 `ENERGY_UP.grd` / `ENERGY_DW.grd` / `WEIGHT_UP.grd` /
+  `WEIGHT_DW.grd` **同此布局**（(n_band_spin, n_k)、14 列定宽、第 3 轴无关；
+  行 = 该自旋的带）
 
 数值格式：**每个数值占 14 列**（`"%14.6f"`），一行 = 14 × n_k 个字符，
 字段之间没有额外的分隔符（靠定宽对齐）。这与 vaspkit 实测的 `.grd`
@@ -849,19 +874,19 @@ vaspkit 格式）才有表头 `# 路径距离(2π/Å)  E(eV, 绝对值)  权重 
 
 | | 本工具的 `WEIGHT.grd` | vaspkit 282 的 `WEIGHT.grd` |
 |---|---|---|
-| 做法 | Bloch-character 投影法：把超胞态投影到原胞的各个候选 k，权重 = 该候选上的谱权重 | WAVECAR 平面波展开：把超胞波函数展开成原胞带，权重 = 原胞带系数 \|c(k)\|² |
-| 含义 | **G 分辨**的谱权重（"这个态属于哪个 G"） | 原胞带的**平面波系数**的模方 |
-| 归一 | **不归一**（数值量级 ~ 原胞的电子数，典型 0.1 ~ 几十） | 归一（0 ~ 1） |
+| 做法 | 平面波构造（Popescu–Zunger 严格谱权重）：按候选动量的等价类把超胞态的平面波系数求和，权重 = 该候选上的谱权重 $\sum_g \|C(g+k'-K)\|^2$ | 把超胞波函数展开成原胞带，权重 = 原胞带系数 \|c(k)\|² |
+| 含义 | **候选动量分辨**的谱权重（"这条超胞带把多少权重放在候选 k' 上"） | 原胞带的**平面波系数**的模方 |
+| 归一 | 每个超胞带对全部候选归一（$\sum_{k'} P = 1$，完备性恒等式见 §6b）；单个候选上的权重在 0 ~ 1 之间 | 归一（0 ~ 1） |
 
-两者都叫"权重"但**物理含义不同** ⇒ 数值不能互相比较。我们的权重在**同一次
-计算内**可比；跨体系比较没有意义。MATLAB 脚本用 `caxis` 自动归一，
-所以配色不受影响。
+两者都叫"权重"但**物理含义不同** ⇒ 数值不能互相比较。我们的权重是同一次
+计算内的严格谱权重（每个超胞带对候选归一到 1），与 vaspkit 282 的 |c(k)|²
+不是同一个量。MATLAB 脚本用 `caxis` 自动归一，所以配色不受影响。
 
 ### 13.5b ⚠ 展开能带图的两种模式（`--unfold-mode`）
 
-| | `assign`（默认） | `full`（经典 Bloch-character 展开能带图） |
+| | `assign`（默认） | `full`（经典展开能带图：画**全部**超胞带） |
 |---|---|---|
-| 每个路径点画哪些带 | 只画**归属到该 k′** 的带（`unfold.unfold_supercell` 的候选重组：`assign = w.argmax(axis=1)`） | 画**全部**超胞带（3×1×1 时 96 条） |
+| 每个路径点画哪些带 | 只画**归属到该 k′** 的带（`assemble_band(..., mode='assign')`：取原胞 k 等于路径点的那个候选，候选内有效带按能量升序） | 画**全部**超胞带（3×1×1 时 96 条） |
 | 颜色 | 该带在 k′ 通道的权重 | 同左 |
 | 画面 | **就是原胞的能带 + 权重** —— 干净，但**没有折叠副本** | 强带 = 原胞在 k′ 的带；弱带 = 别的 k′ 的带（**折叠副本**）⇒ 有"低权重色散"的**弥散背景** |
 | 典型带数（3×1×1） | 35 | 96 |

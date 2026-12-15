@@ -3,7 +3,9 @@
 **UnfoldFS** unfolds the result of a **supercell VASP calculation** back into the
 **primitive first Brillouin zone** and turns it into a Fermi surface carrying the
 spectral weight `A(k, E_F)`, written in formats that **VESTA / XCrySDen /
-FermiSurfer** open directly.
+FermiSurfer** read (FermiSurfer chooses its reader by file extension: the
+per-band `band.N` files hold `.frmsf` content and must be renamed to
+`*.frmsf` before opening).
 
 * Algorithm, conventions and every measured number → [`docs/algorithms.md`](docs/algorithms.md)
 * Field-by-field specification of the output files → [`docs/formats.md`](docs/formats.md)
@@ -61,18 +63,26 @@ the module entry point is equivalent (`python -m unfoldfs.cli --help`).
 
 ```bash
 unfoldfs gen    --supercell POSCAR --primcell PRIMCELL.vasp --transmat TRANSMAT.in
-                [--resolution R] [--grid P1 P2 P3] [--grid-type {gamma,mp}]
-                [--outdir DIR] [--nbands N] [--encut E] [--kpar K]
+                [--allow-lattice-mismatch] [--resolution R] [--grid P1 P2 P3]
+                [--grid-type {gamma,mp}] [--outdir DIR] [--nbands N]
+                [--encut E] [--kpar K]
 unfoldfs unfold --dir DIR --wavecar WAVECAR
+                [--allow-lattice-mismatch]
                 [--ef {auto,vbm,doscar,value}] [--delta D] [--sigma S]
-                [--min-dominance X]
-                [--strict-dominance] [--no-symmetrize] [--outdir DIR]
+                [--min-dominance X] [--strict-dominance]
+                [--symprec S] [--mag-dir DIR] [--no-symmetrize] [--outdir DIR]
 unfoldfs fs     --npz A(k,E).npz --prim PRIMCELL.vasp
-                [--mode {crest,spectral}] [--symprec S] [--verify OTHER.npz]
+                [--kz KZ] [--spin {total,up,down}] [--ef EF]
+                [--mode {crest,spectral}] [--symprec S]
+                [--mag-dir DIR] [--blur B] [--max-shift E] [--min-weight-frac F]
+                [--no-symmetrize] [--no-covariance] [--verify OTHER.npz]
                 [--velocity] [--rays N] [--out OUT.npz]
 unfoldfs band   --supercell … --primcell … --transmat … --kpath KPATH.in --outdir DIR
+                [--allow-lattice-mismatch]
                 # stage 2: unfoldfs band --dir DIR --outdir DIR2 [--e-min E] [--e-max E]
-                #          [--wavecar WAVECAR] [--mirror] [--no-plot] [--no-symmetrize]
+                #          [--wavecar WAVECAR] [--allow-lattice-mismatch]
+                #          [--mirror] [--no-plot] [--no-symmetrize]
+                #          [--symprec S] [--mag-dir DIR]
 unfoldfs info   --dir DIR [--grid-map GRID_MAP]
 ```
 
@@ -80,14 +90,24 @@ unfoldfs info   --dir DIR [--grid-map GRID_MAP]
   **VASP 6.6.0 crashes on an explicit list that repeats a k-point**), plus
   `grid_map.npz` (needed by `unfold`) and `INCAR.suggested` (with `ISYM = 0` and
   `LWAVE = .TRUE.`).
-* **`unfold`** — unfolds and writes the Fermi-surface files. `--ef auto` first
-  decides whether the system is metallic: for a metal it takes the E_F from
-  DOSCAR, otherwise `VBM + delta`. `--wavecar WAVECAR` points at the
+* **`unfold`** — unfolds and writes the Fermi-surface files. `--ef auto`
+  decides E_F in four steps, in this order: ① a band crosses the occupation
+  threshold 0.5 (`has_fermi_crossing`) → the DOSCAR E_F (metal); ② the gap
+  `CBM − VBM ≤ 0.05 eV` → the DOSCAR E_F (zero-gap / semimetal); ③ the
+  DOSCAR E_F lies inside the gap → `VBM + delta` (semiconductor);
+  ④ otherwise → the DOSCAR E_F. `--ef vbm` gives `VBM + delta`,
+  `--ef doscar` the DOSCAR E_F, and a number is taken as E_F directly
+  (`auto` falls back to the DOSCAR E_F with a warning if the occupation
+  numbers are unavailable). `--wavecar WAVECAR` points at the
   `WAVECAR` of the calculation (**required** — the weights are the plane-wave
   spectral weights of §2.2, and the INCAR must carry `LWAVE = .TRUE.`).
   `--min-dominance X` lowers the single-G dominance gate, which is needed
   for states that are not eigenstates of the primitive translations (a
-  charge-density wave, a vacancy).
+  charge-density wave, a vacancy). `--allow-lattice-mismatch` (also accepted
+  by `gen` and `band`) accepts a `TRANSMAT.in` that is not consistent with the
+  supercell lattice of `POSCAR`: k points only are mapped, the lattice is not
+  checked (the vaspkit convention), which is needed when the reference cell
+  is a different structure.
 * **`fs`** — the *last step*: extract the Fermi surface from the spectral
   function, diagnose it, and check it. See §2.1.
 * **`band`** — unfolded bands along a k path, in two stages: read `KPATH.in` and
@@ -140,6 +160,17 @@ step where most of the silent errors live:
 * **Fermi velocity** — `--velocity` follows the crest along rays from Γ and
   gives |v_F| at E_F (using the crest field, not the per-band index, which
   jumps between k points in an unfolded supercell).
+* **options** — `--kz KZ` selects a kz slice (fractional coordinate; default
+  the middle layer). `--ef EF` overrides the E_F stored in the npz (it must lie
+  inside the `A(k,E)` energy window; to move E_F further, re-run `unfold` with
+  `--ef`). `--spin {total,up,down}` and `--mag-dir DIR` select the total or one
+  spin-resolved spectral function of a magnetic calculation (see `A_spin0` /
+  `A_spin1` below). `--blur` is the width (in grid cells) of the Gaussian
+  smoothing of the crest field; `--max-shift` (gate ②, default 0.25 eV) and
+  `--min-weight-frac` (gate ③, default 0.02) set the amplitude gates;
+  `--no-symmetrize` turns off the orbit average of the crest field,
+  `--no-covariance` skips the δ(R) diagnostic, `--symprec` sets the spglib
+  tolerance.
 
 Run any command with `--help` for the full parameter list.
 
@@ -173,15 +204,18 @@ waves requires a stricter, atom-centred projection (Quan et al., PRB **113**
 ### One default behaviour of `unfold`
 
 The unfolded spectral weight `A(k,E)` is **not covariant** under the crystal
-point group — two symmetry-related k points can differ by 100 %. Two causes
+point group — two symmetry-related k points can differ by O(1). Two causes
 contribute: an operation that does not preserve the supercell lattice folds
 symmetry-related momenta onto different sets of supercell momenta (this
-affects every unfolding method), and the replica average, which is taken over
-a single representative atom and is therefore not equivariant under a
-permutation of the atoms of the supercell. The isosurface of a Fermi surface built from it is therefore
+affects every unfolding method), and the discrete assignment of a supercell
+state to a candidate momentum, which is not equivariant where the state is
+shared between two candidate momenta (localised on a small fraction of the
+mesh: 0.26 % of the mesh for the √3×√3 supercell of 1T-TaS₂; §6 item 8).
+The isosurface of a Fermi surface built from it is therefore
 distorted with respect to the crystal symmetry. **By default `A(k,E)` is
-orbit-averaged over the full primitive-cell point group**, which brings the
-measured relative deviation from 1.000e+00 down to 0.000e+00. `--no-symmetrize`
+orbit-averaged over the full primitive-cell point group** (a projection onto
+the symmetry-invariant subspace), which makes the stored spectrum invariant
+under those operations at machine precision. `--no-symmetrize`
 turns this off. The per-band data
 (`band.N`, `FS.bxsf`, `band_e`/`band_w` in the npz) is **not** symmetrised:
 symmetry-related points simply do not have the same set of bands.
@@ -212,7 +246,7 @@ calculation made without it cannot be unfolded by this route afterwards.
 | Tool | File to open | What you get |
 |---|---|---|
 | **XCrySDen** | `FS.bxsf` | Fermi surface from the per-band energy grid (**Γ grid only**) |
-| **FermiSurfer** | `band.N` | per-band Fermi surfaces (energies relative to E_F, open as they are) |
+| **FermiSurfer** | `band.N` | per-band Fermi surfaces (energies relative to E_F). The content is FermiSurfer's `.frmsf` format, but the files are named `band.N`; FermiSurfer dispatches on the extension, so rename/copy them to `*.frmsf` first |
 | **VESTA** | `FS.cube` | the `A(k, E_F)` **volumetric field** — ⚠ **not** the Fermi surface: its isosurface is the ridge's two flanks (see §6.4) |
 | Python | `A(k,E).npz` | the full spectral function plus metadata, for your own analysis |
 
@@ -234,7 +268,12 @@ unfoldfs band --dir run/ --outdir bandfs/
 
 The files `ENERGY.grd` / `MOMENTUM.grd` / `WEIGHT.grd` / `KLABELS` in `bandfs/`
 have **exactly the names and layout of the vaspkit ones**, so an existing MATLAB
-plotting script works on them unchanged.
+plotting script works on them unchanged. For a magnetic calculation
+(`nspin = 2`) the command also writes the spin-resolved files `ENERGY_UP.grd`,
+`ENERGY_DW.grd`, `WEIGHT_UP.grd`, `WEIGHT_DW.grd` (same `.grd` layout;
+`UP` = spin 0, `DW` = spin 1; `MOMENTUM.grd` and `KLABELS` are shared);
+`ENERGY.grd` / `WEIGHT.grd` hold the total spectrum. The npz then also
+contains `A_spin0` / `A_spin1` (and `nspin = 2`).
 
 ## 4. Output files
 
@@ -242,9 +281,10 @@ plotting script works on them unchanged.
 |---|---|---|
 | `FS.cube` | VESTA / XCrySDen / VMD | Gaussian cube: the volume data is `A(k, E_F)`; the header gives E_F and the suggested isosurface level |
 | `FS.bxsf` | XCrySDen / FermiSurfer | per-band energy grid (**Γ grid only**) |
-| `band.N` | FermiSurfer | FermiSurfer `.frmsf` per-band files (one band each, energies relative to E_F) |
-| `A(k,E).npz` | yourself | spectral function volume data, grids, per-band energies/weights, metadata |
+| `band.N` | FermiSurfer | FermiSurfer `.frmsf` per-band files (one band each, energies relative to E_F); the file name has no `.frmsf` extension — **rename/copy to `*.frmsf` before opening** (FermiSurfer dispatches on the extension) |
+| `A(k,E).npz` | yourself | spectral function volume data, grids, per-band energies/weights, metadata (magnetic runs add `A_spin0`/`A_spin1`, `nspin`) |
 | `ENERGY/MOMENTUM/WEIGHT.grd`, `KLABELS` | vaspkit / MATLAB | the four unfolded-band files, same names and layout as vaspkit's |
+| `ENERGY_UP/DW.grd`, `WEIGHT_UP/DW.grd` | vaspkit / MATLAB | spin-resolved unfolded-band `.grd` matrices, written only for magnetic calculations (`_UP` = spin 0, `_DW` = spin 1) |
 
 > The numbering of `band.N` is by **ascending energy**: `band.1` is the lowest
 > deep band, **not** the first band crossing E_F. The `band_e`/`band_w` arrays
@@ -265,18 +305,27 @@ plotting script works on them unchanged.
 
 ## 6. Known limitations (the short version)
 
-1. **No SOC** (`ISPIN = 1`) — gap values are a baseline only.
-2. **Magnetism is implemented but exercised only on synthetic test data.**
-   Both layouts are read: *collinear* (`ISPIN = 2` — two spin components in
-   the WAVECAR) and *non-collinear* (`LNONCOLLINEAR = .TRUE.` — the
-   EIGENVAL header still says `ISPIN = 1`, but every k point carries
-   2×NBANDS bands, so the spin structure is inferred from the file
-   layout rather than from the header field). The two files split their
-   spin blocks differently (EIGENVAL per k point, WAVECAR globally), so
-   the package maps them explicitly and cross-checks the eigenvalues
-   against each other: a mismatch is reported instead of being silently
-   mis-assigned. Run it on a real magnetic calculation before trusting
-   the result.
+1. **SOC has not been exercised.** The published examples use non-magnetic
+   calculations (`ISPIN = 1`, no `LSORBIT`); gap values without SOC are a
+   baseline only. Spin-orbit coupling requires the non-collinear layout in
+   VASP, which the reader accepts (`LNONCOLLINEAR = .TRUE.`: the EIGENVAL
+   header still says `ISPIN = 1`, but every k point carries 2×NBANDS bands,
+   so the spin structure is inferred from the file layout rather than from
+   the header field), but no SOC calculation is benchmarked.
+2. **Magnetism** is implemented for both layouts — *collinear*
+   (`ISPIN = 2` — two spin components in the WAVECAR) and *non-collinear*
+   (`LNONCOLLINEAR = .TRUE.`, structure as in item 1) — and has been
+   exercised on a real ferromagnetic fcc Ni calculation (12×12×12 Gamma
+   grid; `docs/algorithms.md` §15.9) in addition to synthetic tests. The two
+   files split their spin blocks differently (EIGENVAL per k point, WAVECAR
+   globally), so the package maps them explicitly and cross-checks the
+   eigenvalues against each other: a mismatch is reported instead of being
+   silently mis-assigned. The magnetization is a pseudovector: spin-resolved
+   spectra are symmetrised only under the subgroup that preserves it
+   (`--mag-dir`), and `unfold`/`band` write spin-resolved arrays
+   (`A_spin0`/`A_spin1` in the npz; `ENERGY_UP/DW.grd`, `WEIGHT_UP/DW.grd`).
+   The non-collinear layout (the one SOC uses) has so far been exercised on
+   synthetic test data only.
 3. The k sampling of a metallic path is still sparse, so a **quantitative
    Fermi-surface shape** needs a denser sampling of the supercell BZ; the
    energies, the connectivity of the bands, the topology (how many pockets) and
