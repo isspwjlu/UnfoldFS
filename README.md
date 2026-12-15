@@ -71,11 +71,13 @@ unfoldfs unfold --dir DIR --wavecar WAVECAR
                 [--ef {auto,vbm,doscar,value}] [--delta D] [--sigma S]
                 [--min-dominance X] [--strict-dominance]
                 [--symprec S] [--mag-dir DIR] [--no-symmetrize] [--outdir DIR]
+                [--magnetic-symmetrization {coset,full}]
 unfoldfs fs     --npz A(k,E).npz --prim PRIMCELL.vasp
                 [--kz KZ] [--spin {total,up,down}] [--ef EF]
                 [--mode {crest,spectral}] [--symprec S]
                 [--mag-dir DIR] [--blur B] [--max-shift E] [--min-weight-frac F]
                 [--no-symmetrize] [--no-covariance] [--verify OTHER.npz]
+                [--magnetic-symmetrization {coset,full}]
                 [--velocity] [--rays N] [--out OUT.npz]
 unfoldfs band   --supercell … --primcell … --transmat … --kpath KPATH.in --outdir DIR
                 [--allow-lattice-mismatch]
@@ -83,6 +85,7 @@ unfoldfs band   --supercell … --primcell … --transmat … --kpath KPATH.in -
                 #          [--wavecar WAVECAR] [--allow-lattice-mismatch]
                 #          [--mirror] [--no-plot] [--no-symmetrize]
                 #          [--symprec S] [--mag-dir DIR]
+                #          [--magnetic-symmetrization {coset,full}]
 unfoldfs info   --dir DIR [--grid-map GRID_MAP]
 ```
 
@@ -170,7 +173,11 @@ step where most of the silent errors live:
   `--min-weight-frac` (gate ③, default 0.02) set the amplitude gates;
   `--no-symmetrize` turns off the orbit average of the crest field,
   `--no-covariance` skips the δ(R) diagnostic, `--symprec` sets the spglib
-  tolerance.
+  tolerance (default 1e-4; at 1e-5, e.g., 1H-NbSe₂ is reduced to 4 of its
+  12 operations). `--magnetic-symmetrization {coset,full}` picks the
+  operation set for the total spectrum of a magnetic calculation (default
+  `coset`, the subgroup m' = ±m; `full` = the whole point group, kept for
+  reproducing the old behaviour, and warned about).
 
 Run any command with `--help` for the full parameter list.
 
@@ -322,8 +329,12 @@ contains `A_spin0` / `A_spin1` (and `nspin = 2`).
    eigenvalues against each other: a mismatch is reported instead of being
    silently mis-assigned. The magnetization is a pseudovector: spin-resolved
    spectra are symmetrised only under the subgroup that preserves it
-   (`--mag-dir`), and `unfold`/`band` write spin-resolved arrays
-   (`A_spin0`/`A_spin1` in the npz; `ENERGY_UP/DW.grd`, `WEIGHT_UP/DW.grd`).
+   (`--mag-dir`), the total spectrum under the coset m' = ±m (operations
+   that flip the magnetization swap ↑ and ↓ and leave the spin sum
+   invariant; `--magnetic-symmetrization full` restores the old full
+   point-group choice and warns). `unfold`/`band` write spin-resolved
+   arrays (`A_spin0`/`A_spin1` in the npz; `ENERGY_UP/DW.grd`,
+   `WEIGHT_UP/DW.grd`).
    The non-collinear layout (the one SOC uses) has so far been exercised on
    synthetic test data only.
 3. The k sampling of a metallic path is still sparse, so a **quantitative

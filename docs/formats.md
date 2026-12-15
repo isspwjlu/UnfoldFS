@@ -758,8 +758,9 @@ A(k,E_F) 峰值 / 全局峰值 = 0.134
   行 = 该自旋的带、列 = 路径点）；两个自旋的带数可以不同 ⇒ 行数各自独立。
 * `MOMENTUM.grd` / `KLABELS` 两个自旋共用；`ENERGY.grd` / `WEIGHT.grd` 是
   **总谱**，`unfolded_band.dat` 与 `unfolded_band.png` 也画总谱。
-* 默认对称化开启时：总谱的权重按**原胞完整点群**做轨道平均，自旋分辨的权重
-  按**保持磁化方向的严格子群**（磁矩是赝矢量，`m' = det(R)·R·m = +m`）平均
+* 默认对称化开启时：总谱的权重按**余群** `m' = ±m` 做轨道平均，
+  自旋分辨的权重按**保持磁化方向的严格子群**（磁矩是赝矢量，`m' = det(R)·R·m = +m`）平均；
+  `--magnetic-symmetrization full` 可改用原胞完整点群（旧行为，会告警）
   （`docs/algorithms.md` §15.9）。
 
 **两种画法**（`--plot-style`）：
