@@ -319,7 +319,9 @@ class SymmetryOps:
 def cartesian_rotations(ops: SymmetryOps, b_prim: np.ndarray) -> np.ndarray:
     """点群操作在**笛卡尔**坐标下的矩阵。
 
-    ``R_cart = A R A⁻¹``, 其中 ``A = 2π(B⁻¹)ᵀ`` 是实空间基矢(行向量约定)。
+    ``R_cart = Aᵀ R A⁻ᵀ``, 其中 ``A = 2π(B⁻¹)ᵀ`` 是实空间基矢(行 = 基矢)。
+    解释: 列向量写法 v = Aᵀ s、spglib 的分数旋转 s' = R s ⇒ v' = Aᵀ R A⁻ᵀ v,
+    故 R_cart = Aᵀ R A⁻ᵀ; 只有它是正交阵(旧式 A R A⁻¹ 在非立方晶格上不正交)。
 
     ⚠ **不要在分数基上判断几何**: 分数基下的 R 不是正交阵(它只是整数阵),
       而且 k 的 mod 1 包装会把**方向**的相等判断毁掉(方向不是格矢)。
@@ -328,7 +330,7 @@ def cartesian_rotations(ops: SymmetryOps, b_prim: np.ndarray) -> np.ndarray:
     a_mat = 2.0 * np.pi * np.linalg.inv(b).T
     a_inv = np.linalg.inv(a_mat)
     rot = np.asarray(ops.rotations, dtype=float)
-    return np.einsum("ij,njk,kl->nil", a_mat, rot, a_inv)
+    return np.einsum("ij,njk,kl->nil", a_mat.T, rot, a_inv.T)
 
 
 def ops_preserving_magnetization(ops: SymmetryOps, b_prim: np.ndarray,
