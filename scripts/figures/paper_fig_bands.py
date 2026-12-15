@@ -12,7 +12,8 @@
 PRB 版式(与 ``prb_style.py`` 一致):
   * 画布 7.0 in 宽 = PRB 全栏 \\linewidth ⇒ 图里写的字号就是印刷磅值;
   * 图内**不写总标题、不写长注释**(caption 承担);
-  * 底部一条横向色标(左 Low 右 High), 标签在色标**下面**, 不压任何轴标签。
+  * 竖直色标放在最右侧(与四个面板同高; 低在底、高在顶), 刻度数字在色标
+    右侧, 标题沿色条竖排; 图上**不画**画布底部的横向色标。
 
 用法:
   python paper_fig_bands.py --ef -1.501119 \
@@ -54,6 +55,11 @@ CMAP_FOLDED = "turbo"
 BG_FOLDED = "#30123b"
 CMAP_ERR = ["#d43b1b", "#1f6fb4"]
 
+# 本图 4 个面板很窄(7 in 宽塞 4 栏, 右侧还要留一条竖直色标), 英文面板标题较长
+# ("(a) primitive cell (direct calculation)" 在 9 pt 下宽 1.92 in) ⇒ 用
+# house style 的 FS_TITLE 会与 (b) 的标题相碰。比 FS_TITLE 小 0.5 pt(仍 ≥ 8 pt)。
+TITLE_FS = S.FS_TITLE - 0.5
+
 # highlight 模式的自定义色标: **深紫底**(与 fig4 的 turbo 低端 #30123b 同色,
 # 全篇统一) + 明显可辨的副本色 + 最亮的原胞带。
 # 为什么不用 turbo 原样: turbo 的低端(深紫 0.19,0.07,0.23)与副本所在的
@@ -79,7 +85,7 @@ LBL = {
     "rebuild":   {"en": "(d) rebuild error", "zh": "(d) 重建误差"},
     "low":       {"en": "Low", "zh": "低"},
     "high":      {"en": "High", "zh": "高"},
-    # 横向色标的标题(色条正下方)
+    # 竖直色标的标题(写在色条右侧, 旋转 90°)
     "cb_weight": {"en": "spectral weight",
                   "zh": "谱权重"},
     "cb_offset": {"en": "deviation from the nearest primitive-cell band (eV)",
@@ -115,14 +121,17 @@ def kpath_marks(ax, labels, dark: bool):
                 ha=ha, va="top", fontsize=S.FS_TICK, color="k")
 
 
-def add_hbar(fig, rect, label, norm=None, lang="en", cmap=None, invert=False,
-             low_text=None, high_text=None, show_label=True):
-    """底部横向色条: 左 Low 右 High, 标签在色条下方(不压轴标签)。
+def add_vbar(fig, rect, label, norm=None, lang="en", cmap=None, invert=False,
+             low_text=None, high_text=None, show_label=True,
+             ticks=None, tick_labels=None):
+    """竖直色条: 低在底、高在顶, 贴在面板右侧(不画底部横向色条)。
 
     ``cmap``: 覆盖默认色图(给"偏差"编码用)。
     ``invert``: True 时把色标**反向**——偏差编码用 ``magma_r`` 时偏差小 = 亮,
-    所以亮的(左端)应该标成 "0", 暗的(右端)标成最大值。
+    所以亮的(上端)应该标成 "0", 暗的(下端)标成最大值。
     ``low_text`` / ``high_text``: 覆盖两端的文字(偏差编码要写 "0" / "max")。
+    ``ticks`` / ``tick_labels``: 显式数值刻度(折叠图像的谱函数用 0/0.5/1,
+    此时不画两端文字); 省略时退化为只在色条两端标 ``low_text``/``high_text``。
     """
     cax = fig.add_axes(rect)
     if norm is None:
@@ -130,20 +139,29 @@ def add_hbar(fig, rect, label, norm=None, lang="en", cmap=None, invert=False,
     sm = matplotlib.cm.ScalarMappable(norm=norm,
                                       cmap=plt.get_cmap(cmap or CMAP))
     sm.set_array(np.linspace(0, 1, 256))
-    cb = fig.colorbar(sm, cax=cax, orientation="horizontal")
-    cb.set_ticks([])
-    cb.outline.set_visible(False)
-    if invert:
-        # 反向: 色条本身不翻转, 只把两端的标签换位(左=亮端=偏差 0)
-        lo, hi = (high_text or LBL["high"][lang]), (low_text or LBL["low"][lang])
+    cb = fig.colorbar(sm, cax=cax, orientation="vertical")
+    cb.outline.set_linewidth(S.LW_THIN)
+    if ticks is not None:
+        cb.set_ticks(ticks)
+        if tick_labels is not None:
+            cb.set_ticklabels(tick_labels)
+        cb.ax.tick_params(labelsize=S.FS_TICK, length=2.5,
+                          width=S.LW_THIN, pad=1.5)
     else:
-        lo, hi = (low_text or LBL["low"][lang]), (high_text or LBL["high"][lang])
-    cax.text(-0.010, 0.5, lo, transform=cax.transAxes, ha="right",
-             va="center", fontsize=S.FS_ANNOT)
-    cax.text(1.010, 0.5, hi, transform=cax.transAxes, ha="left",
-             va="center", fontsize=S.FS_ANNOT)
+        cb.set_ticks([])
+        if invert:
+            # 反向: 色条本身不翻转, 只把两端的标签换位(上端=亮端=偏差 0)
+            lo, hi = (high_text or LBL["high"][lang]), \
+                     (low_text or LBL["low"][lang])
+        else:
+            lo, hi = (low_text or LBL["low"][lang]), \
+                     (high_text or LBL["high"][lang])
+        cax.text(0.5, -0.018, lo, transform=cax.transAxes, ha="center",
+                 va="top", fontsize=S.FS_ANNOT)
+        cax.text(0.5, 1.018, hi, transform=cax.transAxes, ha="center",
+                 va="bottom", fontsize=S.FS_ANNOT)
     if show_label:
-        cax.set_xlabel(label, fontsize=S.FS_ANNOT, labelpad=3)
+        cb.set_label(label, fontsize=S.FS_ANNOT, labelpad=3)
     return cax
 
 
@@ -323,7 +341,7 @@ def build(ef, prim_dat, unfold_dats, titles, labels, out, png=None,
         norm = None
 
     lines_panel(axes[0], dp, ep, ef, lo_abs, hi_abs)
-    axes[0].set_title(f"(a) {titles[0]}", fontsize=S.FS_TITLE)
+    axes[0].set_title(f"(a) {titles[0]}", fontsize=TITLE_FS)
     kpath_marks(axes[0], labels, dark=False)
     # 原胞是画线图 ⇒ 边框**四周都有**(house style 默认只留左/下)
     for side in ("top", "right"):
@@ -391,7 +409,7 @@ def build(ef, prim_dat, unfold_dats, titles, labels, out, png=None,
         # 面板标题与 k 路径标记对**所有**展开面板生效 —— 2026-12-05 修复:
         # 旧代码 folded 分支里 continue 跳过了这两行, (b)(c) 因此既没有
         # 面板标题也没有 Γ/M/K 高对称点标记(只有 (a)(d) 有)。
-        ax.set_title(f"({S.letter(i + 1)}) {title}", fontsize=S.FS_TITLE)
+        ax.set_title(f"({S.letter(i + 1)}) {title}", fontsize=TITLE_FS)
         kpath_marks(ax, labels, dark=True)
 
     for i, ax in enumerate(axes):
@@ -412,7 +430,7 @@ def build(ef, prim_dat, unfold_dats, titles, labels, out, png=None,
     ax.set_ylim(0.0, 35.0)
     ax.set_xlabel(LBL["path_dist"][lang])
     ax.set_ylabel(LBL["err"][lang])
-    ax.set_title(LBL["rebuild"][lang], fontsize=S.FS_TITLE)
+    ax.set_title(LBL["rebuild"][lang], fontsize=TITLE_FS)
     ax.tick_params(labelsize=S.FS_TICK)
     ax.legend(fontsize=S.FS_LEG, loc="upper right")
     for s_ in ("top", "right"):
@@ -420,11 +438,13 @@ def build(ef, prim_dat, unfold_dats, titles, labels, out, png=None,
 
     # 中文版的 (d) 面板 y 轴标签比英文版宽("误差（meV）"), 英文版就已经压到
     # (c) 面板的热图上 ⇒ 中文版把列间距拉开一点, 让它落在空白里。
-    fig.subplots_adjust(left=0.065, right=0.995, top=0.90, bottom=0.16,
+    # right 从 0.995 收到 0.915: 空出的右侧放竖直色标(与面板同高), 不占画布底部。
+    LEFT, RIGHT, TOP, BOTTOM = 0.065, 0.915, 0.90, 0.16
+    fig.subplots_adjust(left=LEFT, right=RIGHT, top=TOP, bottom=BOTTOM,
                         wspace=0.58)
 
-    # ---- 横向色标: (b)(c) 的颜色必须有标尺, 否则读者无从解读 ----
-    # 放在 (b)(c) 面板正下方, 与被解释的面板对齐。
+    # ---- 竖直色标: (b)(c) 的颜色必须有标尺, 否则读者无从解读 ----
+    # 放在 (d) 面板右侧, 上下与四个面板对齐。
     if color_by == "turbo_bg":
         cb_label = LBL["cb_weight"][lang]
         cb_cmap = turbo_with_bg(bg_color, bg_blend)
@@ -467,18 +487,16 @@ def build(ef, prim_dat, unfold_dats, titles, labels, out, png=None,
         cb_norm = norm if norm is not None else matplotlib.colors.Normalize(0, 1)
         cb_invert = False
         cb_lo, cb_hi = None, None
-    # (b)(c) 面板在整幅图里的横向位置: 图宽 7.0 in, 左边距 6.5%,
-    # 4 个面板 + 间距 ⇒ 用 subplots_adjust 后的实际位置反推太脆,
-    # 直接按等分算出 (b)(c) 两格的中点即可(色标只要求**大致**对齐)。
-    left, right = 0.065, 0.995
-    span = right - left
-    panel_w = span / (n + 1)
-    cb_x = left + panel_w * (1.0 + 0.06)          # (b) 面板左缘 + 一点余量
-    cb_w = panel_w * 2.0 * (0.62 if color_by in ("folded", "folded_ind") else 0.92)
-    add_hbar(fig, [cb_x, 0.062, cb_w, 0.016], cb_label, norm=cb_norm,
-             lang=lang, cmap=cb_cmap, invert=cb_invert,
+    # 折叠图像用数值刻度(0 / 0.5vmax / vmax); 其余定性编码走两端文字。
+    cb_ticks = cb_ticklabels = None
+    if color_by in ("folded", "folded_ind"):
+        vmax_cb = float(cb_norm.vmax)
+        cb_ticks = [0.0, 0.5 * vmax_cb, vmax_cb]
+        cb_ticklabels = [f"{t:g}" for t in cb_ticks]
+    add_vbar(fig, [0.933, BOTTOM, 0.0115, TOP - BOTTOM], cb_label,
+             norm=cb_norm, lang=lang, cmap=cb_cmap, invert=cb_invert,
              low_text=cb_lo, high_text=cb_hi,
-             show_label=True)
+             show_label=True, ticks=cb_ticks, tick_labels=cb_ticklabels)
 
     S.save(fig, out, png_preview=png)
     plt.close(fig)
