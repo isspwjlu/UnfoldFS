@@ -233,16 +233,15 @@ def _detect_layout(band_rows: list[list[str]], nbands_hdr: int,
                 f"无法分成两个自旋分量: {path}")
         return SPIN_LAYOUT_SPLIT, nl, nl, False
     if nf == 5 and _looks_like_band_no(band_rows[0]):
-        # **实测 VASP 6.6 的磁性格式**: 每行 = (带号, E↑, E↓, m↑, m↓)
-        # —— 两个自旋分量的能量在同一行, 后两个数是**磁矩**(不是占据数!)。
-        # 带轴总长度 = 2×行数: 前半是 E↑ 列(自旋 0), 后半是 E↓ 列(自旋 1)。
-        # ⚠ 不能把 m↑/m↓ 当占据数 —— 它们的量级任意、可正可负。
-        return SPIN_LAYOUT_PAIRED, nl, 2 * nl, False
-    if nf == 4 and _looks_like_band_no(band_rows[0]):
-        # 带号 + 两个能量(无磁矩): 与 PAIRED 同结构, 只是少了磁矩列
-        return SPIN_LAYOUT_PAIRED, nl, 2 * nl, False
+        # **实测 VASP 6.6 的磁性格式**: 每行 = (带号, E↑, E↓, occ↑, occ↓)
+        # —— 第 4/5 列是**占据数**(VASP 标准列; 含展宽残差, 如 1.000088 /
+        # -0.000709)。两个自旋分量的能量在同一行, 带轴总长度 = 2×行数:
+        # 前半是 E↑ 列(自旋 0), 后半是 E↓ 列(自旋 1)。
+        return SPIN_LAYOUT_PAIRED, nl, 2 * nl, True
+    # 4 字段: 不存在自洽的磁性布局(带号 + E↑ + E↓ 是 3 字段, 与 PLAIN 冲突;
+    # 且没有任何真实/合成样本) ⇒ 不猜, 明确报错。
     raise ValueError(
-        f"EIGENVAL 带行的字段数 {nf} 不受支持(支持 1/2/3/4/5) —— "
+        f"EIGENVAL 带行的字段数 {nf} 不受支持(支持 1/2/3/5) —— "
         f"布局无法判定: {path}")
 
 
@@ -348,16 +347,27 @@ def _fill_rows(rows, layout, n_total, ik, energies, occupations,
             band_spin[ik, ib] = spin
             band_in_spin[ik, ib] = b
         return
-    # PAIRED: 每行 = (带号, E↑, E↓, m↑, m↓) —— 两个自旋的能量在同一行。
+    # PAIRED: 每行 = (带号, E↑, E↓, occ↑, occ↓) —— 两个自旋的能量在同一行。
     # 带轴**分两段**: 前 nl 条是自旋 0(E↑ 列), 后 nl 条是自旋 1(E↓ 列)。
-    # ⚠ 后两个数是**磁矩**(量级任意、可正可负), 不是占据数 ⇒ 不进占据。
+    # 第 4/5 列是**占据数**(occ↑/occ↓); 首字段一律是带号(检测条件
+    # _looks_like_band_no 已保证) ⇒ base=1。
     half = n_total // 2
     for ib, r in enumerate(rows):
-        base = 1 if len(r) == 5 else 0     # 5 字段时首字段是带号
-        e0 = _num(r[base], "能量")
-        e1 = _num(r[base + 1], "能量")
+        if len(r) < 3:
+            raise ValueError(f"EIGENVAL 带行字段不足: {r} ({path})")
+        if _looks_like_band_no(r):
+            band_no = int(r[0])
+            if band_no != ib + 1:
+                raise ValueError(
+                    f"EIGENVAL 带号错位: k={ik + 1} 处读到带 {band_no}, "
+                    f"应为 {ib + 1}: {path}")
+        e0 = _num(r[1], "能量")
+        e1 = _num(r[2], "能量")
         energies[ik, ib] = e0
         energies[ik, half + ib] = e1
+        if has_occ and len(r) >= 5:
+            occupations[ik, ib] = _num(r[3], "占据数")
+            occupations[ik, half + ib] = _num(r[4], "占据数")
         band_spin[ik, ib] = 0
         band_in_spin[ik, ib] = ib
         band_spin[ik, half + ib] = 1

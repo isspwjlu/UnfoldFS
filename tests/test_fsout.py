@@ -247,6 +247,25 @@ def test_select_fermi_energy_auto_falls_back_to_doscar_with_a_warning():
     assert ef == pytest.approx(0.3)
 
 
+def test_select_fermi_energy_vbm_without_occupations_is_actionable():
+    """没有占据数时 --ef vbm 必须给可操作信息, 而不是裸的 band_edges 报错。"""
+    empty = _band([[1.0, 2.0]], [[0.0, 0.0]])
+    with pytest.raises(ValueError) as ei:
+        select_fermi_energy(dos_ef=0.3, band=empty, mode="vbm")
+    msg = str(ei.value)
+    assert "vbm" in msg and "--ef" in msg
+    assert "数值" in msg and "doscar" in msg
+
+
+def test_is_metal_without_occupations_is_actionable():
+    """没有占据数时 is_metal 抛可操作 ValueError (不是裸的 band_edges 报错)。"""
+    empty = _band([[1.0, 2.0]], [[0.0, 0.0]])
+    with pytest.raises(ValueError) as ei:
+        is_metal(empty)
+    msg = str(ei.value)
+    assert "占据" in msg and "--ef" in msg
+
+
 def test_select_fermi_energy_auto_uses_vbm_when_doscar_ef_sits_in_a_smeared_gap():
     """真实 VASP 数据(带展宽): DOSCAR 的 E_F 落在**带隙中央** ⇒ 不能用它。
 

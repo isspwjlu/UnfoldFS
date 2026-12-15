@@ -244,6 +244,16 @@ def iter_wavecar_kpoints(path: str, hdr: WavecarHeader
     每个 k 块的头记录里还带着该 k 的特征值(``[E, ?, occ] × nbands``), 一并
     读出 —— 反折叠侧用它与 EIGENVAL 的能量交叉核对, 避免自旋分段方式理解错
     而静默算错。
+
+    **记录长度自检**: 每条带的系数记录必须容得下 ``itemsize*nplw`` 字节
+    (``recl >= itemsize*nplw``; 不满足就报错, 提示精度 complex64/128、
+    非共线布局或 nplw 解析错)。
+
+    **非共线 (LNONCOLLINEAR) 的 nbands**: WAVECAR 头里的 ``nbands`` 是
+    **总带数**(两个自旋子各 NBANDS 条), 整个文件只有一个自旋分量, 系数按
+    总带轴排列 —— 对应 EIGENVAL 展开后的整个带轴(PAIRED 布局下 = 每 k 块
+    5 字段带行数的 2 倍)。共线 ISPIN=2 则相反: WAVECAR 有两个自旋分量,
+    每个分量的 ``nbands`` 是每自旋带数。
     """
     dt = np.complex64 if hdr.precision == "complex64" else np.complex128
     itemsize = 8 if hdr.precision == "complex64" else 16
@@ -256,6 +266,16 @@ def iter_wavecar_kpoints(path: str, hdr: WavecarHeader
                 dump = np.frombuffer(fh.read(8 * (4 + 3 * hdr.nbands)),
                                      dtype=np.float64, count=4 + 3 * hdr.nbands)
                 nplw = int(dump[0])
+                need = itemsize * nplw
+                if need > hdr.recl:
+                    raise ValueError(
+                        "WAVECAR 记录长度 recl=%d 字节 < 该 k 点每条带所需的 "
+                        "itemsize*nplw=%d 字节(%d×%d, 精度 %s, rtag=%d) —— "
+                        "记录长度与 itemsize*nplw 不符; 可能原因: 精度 "
+                        "complex64/128 判错、非共线/自旋分量布局、或 nplw "
+                        "解析错: %s"
+                        % (hdr.recl, need, itemsize, nplw, hdr.precision,
+                           hdr.rtag, path))
                 k_frac = np.asarray(dump[1:4], dtype=float)
                 # 头记录里每条带 3 个数: 特征值, ?, 占据
                 eig = np.asarray(dump[4:4 + 3 * hdr.nbands],

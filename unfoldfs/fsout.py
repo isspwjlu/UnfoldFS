@@ -177,7 +177,13 @@ def is_metal(band: BandData, gap_tol: float = 0.05) -> bool:
     """
     if has_fermi_crossing(band):
         return True
-    vbm, cbm = band_edges(band)
+    try:
+        vbm, cbm = band_edges(band)
+    except ValueError as exc:
+        raise ValueError(
+            "无法判定金属性: EIGENVAL 没有占据数/没有占据态(占据数全为 0 或"
+            f"缺失, 带边不可用): {exc}。若在 CLI 中请用 --ef <数值> 或 "
+            "--ef doscar 指定费米能。") from exc
     return bool(cbm - vbm <= gap_tol)
 
 
@@ -241,7 +247,12 @@ def select_fermi_energy(dos_ef: float, band: BandData, mode: str = "auto",
                 return float(vbm) + float(offset)
             return float(dos_ef)                  # E_F 在带隙外 ⇒ 金属
         if key == "vbm":
-            vbm, _cbm = band_edges(band)
+            try:
+                vbm, _cbm = band_edges(band)
+            except ValueError as exc:
+                raise ValueError(
+                    "无法用 --ef vbm 选费米能: EIGENVAL 没有占据数/没有占据态 "
+                    f"({exc})。请用 --ef <数值> 或 --ef doscar。") from exc
             return float(vbm) + float(offset)
         try:
             return float(mode)
